@@ -48,7 +48,7 @@
 - 完整 fanout：`artifacts/fanout-20261129-061654-feb393/result.json`，64 个正常矿工、8 个不读取连接、120 秒负载，37,244 个有效非区块 share、0 stale、1,126 个观测作业、8 个慢连接隔离、保留作业峰值 65；压力后 Core 接收区块且最终统计精确。4 个慢连接仅不读取，另 4 个使用有界超长 ID 错误响应制造背压。
 - 受压阶段 share RTT p50/p95/p99 为 1.588/3.501/4.390 ms；全部正常矿工读到通知的 p95 为 268.655 ms，包含客户端 200 ms 读取节奏。RSS 采样 18.13–55.80 MB，非长期无泄漏或多主机容量证明。
 - 压力发现并修复 Windows 反复取消 receive 的丢字节风险，失败轮保留。改为 AFD poll 就绪等待后受保护读取；修复后 27 项基础回归、`artifacts/zmtp-20261129-062013-393949/result.json`（8 项）和 `artifacts/shutdown-20261129-062107-3def3a/result.json`（2 项）通过。
-- 工作流 `.github/workflows/regtest.yml` 通过 actionlint 1.7.12；Windows 下载/校验入口、收集器测试和 CI 入口的 16+4、30 秒 fanout 实跑通过。仓库尚无提交/remote，GitHub 托管运行、Linux 实跑及 Docker 构建尚未执行。详细本地证据和未覆盖边界见 DEVELOPMENT.md 阶段四及 `.github/workflows/README.md`。
+- 工作流 `.github/workflows/regtest.yml` 通过 actionlint 1.7.12；Windows 下载/校验入口、收集器测试和 CI 入口的 16+4、30 秒 fanout 实跑通过。首次托管 Ubuntu real-core 运行发现 Zig 0.17.1 POSIX `connect` timeout 后端 panic，已移除该后端不支持的 timeout 参数并新增 loopback 回归测试；Windows 单测 26 项和 Linux musl 交叉构建通过，修复后的 GitHub Linux 实跑仍待结果。详细证据和边界见 DEVELOPMENT.md 阶段四及 `.github/workflows/README.md`。
 
 ## 持续运行和浏览器
 

@@ -196,7 +196,8 @@ node tests/browser.cjs
 - push/PR 默认 16+4、30 秒；定时和手动默认 64+8、120 秒。`scripts/ci.py` 提供相同本地入口；官方归档 SHA256 固定在工具链元数据中。Windows Core 归档下载、哈希与版本入口已实际验证，未接触已安装节点数据。
 - actionlint 1.7.12 校验通过；CI 收集器 1 项测试通过，覆盖排除配置、钱包、运行时数据、开发会话和递归收集。CI 入口实际跑通 `artifacts/fanout-20261129-062337-dc6c1a/result.json` 的 16+4、30 秒压力。
 - 修复后的 Windows IO 二进制：25 项单测、debug/fast 与 Linux musl 交叉构建通过。真实 Core 基础回归 `artifacts/regtest-20261129-061932-cbb72e/result.json`：27 项，122.282 秒；`artifacts/zmtp-20261129-062013-393949/result.json`：8 项，54.282 秒；`artifacts/shutdown-20261129-062107-3def3a/result.json`：2 项，6.516 秒，全部通过。
-- 本地 CI 状态另见 `artifacts/ci-validation-20261129-dc6c1a.json`。仓库仍无提交和 remote，未触发 GitHub 托管运行；Linux/POSIX 实际运行、Docker 构建/启停及托管 runner 结果仍待工作流运行后验收，不计为本机已通过。
+- 首次 GitHub 托管 Ubuntu real-core 运行在启动后发生连接重置。日志定位为 Zig 0.17.1 POSIX Threaded 后端对非空 connect timeout 直接 panic；Windows 原有分支不受影响。`runtime.connect` 已改为 POSIX 使用标准库支持的无 timeout connect，并新增 loopback 连接回归测试；本机 26 项单测与 Linux musl 交叉构建通过，Linux 实际运行需由修复后的工作流确认。
+- 本地 CI 状态另见 `artifacts/ci-validation-20261129-dc6c1a.json`。仓库快照 `9d1e045` 已推送 `origin/main`；本次修复提交后的 GitHub 托管运行尚待验收。Linux/POSIX 实际运行、Docker 构建/启停结果不计为本机已通过。
 
 ## 继续开发的明确未完成项
 

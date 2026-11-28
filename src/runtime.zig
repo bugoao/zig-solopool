@@ -105,7 +105,10 @@ pub fn connect(host: []const u8, port: u16, ms: i64) !Stream {
             .expired => error.Timeout,
         };
     }
-    const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp, .timeout = timeout(ms) };
+    // Zig 0.17.1's Threaded POSIX backend panics when ConnectOptions.timeout
+    // is non-none. Leave the connect itself blocking on POSIX; all subsequent
+    // handshake and stream I/O still use their explicit deadlines.
+    const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
     if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
     return (try std.Io.net.HostName.init(host)).connect(io, port, options);
 }
@@ -149,6 +152,17 @@ fn writeOne(s: Stream, bytes: []const u8) anyerror!usize {
 }
 fn timer(ms: i64) void {
     std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {};
+}
+test "connect supports a loopback stream endpoint" {
+    io = std.testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const stream = try connect("127.0.0.1", listener.socket.address.getPort(), 1000);
+    defer close(stream);
+    const accepted = try listener.accept(io);
+    defer close(accepted);
 }
 /// Zig 0.17 Threaded does not implement concurrent net_read/net_write batches on
 /// Windows. Cancel the synchronous operation and join it before reusing buffers.
