@@ -1,0 +1,23 @@
+services:
+  pool:
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "127.0.0.1:3333:3333"
+      - "127.0.0.1:7152:7152"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - type: bind
+        source: ../config.local.json
+        target: /etc/zig-solopool/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - pool-data:/data
+volumes:
+  pool-data:

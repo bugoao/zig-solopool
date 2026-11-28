@@ -1,0 +1,269 @@
+const std = @import("std");
+const rt = @import("runtime.zig");
+const btc = @import("bitcoin.zig");
+pub const Label = struct {
+    data: [256]u8 = @splat(0),
+    len: u16 = 0,
+    pub fn init(value: []const u8) Label {
+        var l: Label = .{};
+        l.len = @intCast(@min(value.len, l.data.len));
+        @memcpy(l.data[0..l.len], value[0..l.len]);
+        return l;
+    }
+    pub fn text(l: *const Label) []const u8 {
+        return l.data[0..l.len];
+    }
+};
+pub const Bucket = struct { epoch: i64 = 0, work: f64 = 0 };
+pub const Worker = struct {
+    id: u64,
+    name: Label = .{},
+    agent: Label = .{},
+    ex1: Label = .{},
+    active: bool = true,
+    start_ms: i64 = 0,
+    last_ms: i64 = 0,
+    accepted: u64 = 0,
+    rejected: u64 = 0,
+    best: f64 = 0,
+    diff: f64 = 0,
+    buckets: [121]Bucket = @splat(.{}),
+};
+pub const Totals = struct { accepted: u64 = 0, rejected: u64 = 0, stale: u64 = 0, duplicates: u64 = 0, low_diff: u64 = 0, blocks_found: u64 = 0, blocks_accepted: u64 = 0, best_difficulty: f64 = 0, slow_disconnects: u64 = 0, validation_ns: u64 = 0, validation_samples: u64 = 0 };
+const Share = struct { worker: Label, hash: btc.Hash, difficulty: f64, assigned: f64, time: i64, block: bool };
+pub const Block = struct { hash: btc.Hash, height: u32, worker: Label, time: i64, result: Label, accepted: bool = false };
+pub const Point = struct { time: i64, hashrate: f64, workers: usize };
+pub const WorkerDto = struct { sessionId: u64, name: []const u8, userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
+pub const ShareDto = struct { worker: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
+pub const BlockDto = struct { hash: []const u8, height: u32, worker: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
+const SavedWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
+const Saved = struct { version: u32 = 1, totals: Totals, workers: []const SavedWorker, blocks: []const Block, chart: []const Point };
+pub const Metrics = struct {
+    mutex: rt.Mutex = .{},
+    workers_map: std.AutoHashMap(u64, Worker),
+    total: Totals = .{},
+    buckets: [121]Bucket = @splat(.{}),
+    shares_ring: [128]Share = undefined,
+    share_count: usize = 0,
+    share_next: usize = 0,
+    blocks_list: rt.List(Block),
+    points: rt.List(Point),
+    started: i64,
+    pub fn init() Metrics {
+        return .{ .workers_map = std.AutoHashMap(u64, Worker).init(rt.alloc), .blocks_list = rt.List(Block).init(rt.alloc), .points = rt.List(Point).init(rt.alloc), .started = rt.now() };
+    }
+    pub fn deinit(m: *Metrics) void {
+        m.workers_map.deinit();
+        m.blocks_list.deinit();
+        m.points.deinit();
+    }
+    pub fn slowDisconnect(m: *Metrics) void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        m.total.slow_disconnects += 1;
+    }
+    pub fn connect(m: *Metrics, id: u64, name: []const u8, agent: []const u8, ex1: []const u8, diff: f64) !void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        if (m.workers_map.count() >= 4096) {
+            var it = m.workers_map.iterator();
+            var oldest: ?u64 = null;
+            var time: i64 = std.math.maxInt(i64);
+            while (it.next()) |e| {
+                if (!e.value_ptr.active and e.value_ptr.last_ms < time) {
+                    oldest = e.key_ptr.*;
+                    time = e.value_ptr.last_ms;
+                }
+            }
+            if (oldest) |key| {
+                _ = m.workers_map.remove(key);
+            } else return error.WorkerHistoryFull;
+        }
+        try m.workers_map.put(id, .{ .id = id, .name = Label.init(name), .agent = Label.init(agent), .ex1 = Label.init(ex1), .diff = diff, .start_ms = rt.now(), .last_ms = rt.now() });
+    }
+    pub fn disconnect(m: *Metrics, id: u64) void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        if (m.workers_map.getPtr(id)) |w| {
+            w.active = false;
+            w.last_ms = rt.now();
+        }
+    }
+    pub fn setDiff(m: *Metrics, id: u64, diff: f64) void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        if (m.workers_map.getPtr(id)) |w| w.diff = diff;
+    }
+    fn add(buckets: *[121]Bucket, time: i64, work: f64) void {
+        const epoch = @divFloor(time, 5000);
+        const b = &buckets[@intCast(@mod(epoch, 121))];
+        if (b.epoch != epoch) b.* = .{ .epoch = epoch };
+        b.work += work;
+    }
+    fn rate(buckets: *const [121]Bucket, time: i64, started: i64) f64 {
+        var work: f64 = 0;
+        const epoch = @divFloor(time, 5000);
+        for (buckets) |b| {
+            if (b.epoch > epoch - 120 and b.epoch <= epoch) work += b.work;
+        }
+        return work * 4294967296.0 / @as(f64, @floatFromInt(std.math.clamp(time - started, 15000, 600000))) * 1000;
+    }
+    pub fn share(m: *Metrics, id: u64, assigned: f64, actual: f64, hash: btc.Hash, is_block: bool, ns: u64) void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        const time = rt.now();
+        m.total.accepted += 1;
+        m.total.best_difficulty = @max(m.total.best_difficulty, actual);
+        m.total.validation_ns +%= ns;
+        m.total.validation_samples += 1;
+        add(&m.buckets, time, assigned);
+        var name: Label = .{};
+        if (m.workers_map.getPtr(id)) |w| {
+            w.accepted += 1;
+            w.best = @max(w.best, actual);
+            w.last_ms = time;
+            add(&w.buckets, time, assigned);
+            name = w.name;
+        }
+        m.shares_ring[m.share_next] = .{ .worker = name, .hash = hash, .difficulty = actual, .assigned = assigned, .time = time, .block = is_block };
+        m.share_next = (m.share_next + 1) % 128;
+        m.share_count = @min(m.share_count + 1, 128);
+    }
+    pub fn reject(m: *Metrics, id: u64, code: u8) void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        m.total.rejected += 1;
+        switch (code) {
+            21 => m.total.stale += 1,
+            22 => m.total.duplicates += 1,
+            23 => m.total.low_diff += 1,
+            else => {},
+        }
+        if (m.workers_map.getPtr(id)) |w| w.rejected += 1;
+    }
+    pub fn block(m: *Metrics, hash: btc.Hash, height: u32, worker: []const u8, result: []const u8, accepted: bool) void {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        for (m.blocks_list.items) |*b| {
+            if (std.mem.eql(u8, &b.hash, &hash)) {
+                if (accepted and !b.accepted) m.total.blocks_accepted += 1;
+                b.result = Label.init(result);
+                b.accepted = accepted;
+                b.time = rt.now();
+                return;
+            }
+        }
+        m.total.blocks_found += 1;
+        if (accepted) m.total.blocks_accepted += 1;
+        if (m.blocks_list.items.len >= 4096) _ = m.blocks_list.orderedRemove(0);
+        m.blocks_list.append(.{ .hash = hash, .height = height, .worker = Label.init(worker), .time = rt.now(), .result = Label.init(result), .accepted = accepted }) catch {};
+    }
+    pub fn stats(m: *Metrics) struct { totals: Totals, hashrate: f64, connections: usize, uptime: i64, validation_avg_ns: u64 } {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        var count: usize = 0;
+        var it = m.workers_map.valueIterator();
+        while (it.next()) |w| {
+            if (w.active) count += 1;
+        }
+        return .{ .totals = m.total, .hashrate = rate(&m.buckets, rt.now(), m.started), .connections = count, .uptime = @divFloor(rt.now() - m.started, 1000), .validation_avg_ns = m.total.validation_ns / @max(1, m.total.validation_samples) };
+    }
+    pub fn workers(m: *Metrics, a: std.mem.Allocator, active_only: bool) ![]WorkerDto {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        var out = rt.List(WorkerDto).init(a);
+        errdefer out.deinit();
+        var it = m.workers_map.valueIterator();
+        while (it.next()) |w| {
+            if (active_only and !w.active) continue;
+            try out.append(.{ .sessionId = w.id, .name = try a.dupe(u8, w.name.text()), .userAgent = try a.dupe(u8, w.agent.text()), .extranonce1 = try a.dupe(u8, w.ex1.text()), .active = w.active, .startTime = w.start_ms, .lastSeen = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .bestDifficulty = w.best, .difficulty = w.diff, .hashRate = if (w.active) rate(&w.buckets, rt.now(), w.start_ms) else 0 });
+        }
+        return out.toOwnedSlice();
+    }
+    pub fn shares(m: *Metrics, a: std.mem.Allocator) ![]ShareDto {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        const out = try a.alloc(ShareDto, m.share_count);
+        for (out, 0..) |*o, i| {
+            const s = &m.shares_ring[(m.share_next + 128 - 1 - i) % 128];
+            o.* = .{ .worker = try a.dupe(u8, s.worker.text()), .hash = try btc.display(a, s.hash), .difficulty = s.difficulty, .assignedDifficulty = s.assigned, .timestampMs = s.time, .isBlock = s.block };
+        }
+        return out;
+    }
+    pub fn blocks(m: *Metrics, a: std.mem.Allocator) ![]BlockDto {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        const out = try a.alloc(BlockDto, m.blocks_list.items.len);
+        for (out, 0..) |*o, i| {
+            const b = &m.blocks_list.items[out.len - 1 - i];
+            o.* = .{ .hash = try btc.display(a, b.hash), .height = b.height, .worker = try a.dupe(u8, b.worker.text()), .timestampMs = b.time, .result = try a.dupe(u8, b.result.text()), .accepted = b.accepted };
+        }
+        return out;
+    }
+    pub fn sample(m: *Metrics) void {
+        const s = m.stats();
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        if (m.points.items.len >= 2880) _ = m.points.orderedRemove(0);
+        m.points.append(.{ .time = rt.now(), .hashrate = s.hashrate, .workers = s.connections }) catch {};
+    }
+    pub fn chart(m: *Metrics, a: std.mem.Allocator) ![]Point {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        return a.dupe(Point, m.points.items);
+    }
+    pub fn workerChart(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]Point {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        const now = rt.now();
+        const epoch = @divFloor(now, 5000);
+        const out = try a.alloc(Point, 120);
+        for (out, 0..) |*point, index| {
+            const tick = epoch - 119 + @as(i64, @intCast(index));
+            var work: f64 = 0;
+            var count: usize = 0;
+            var it = m.workers_map.valueIterator();
+            while (it.next()) |w| {
+                if (!std.mem.eql(u8, w.name.text(), name) or (session != null and w.id != session.?)) continue;
+                const b = w.buckets[@intCast(@mod(tick, 121))];
+                if (b.epoch == tick) work += b.work;
+                if (w.active) count += 1;
+            }
+            point.* = .{ .time = tick * 5000, .hashrate = work * 4294967296.0 / 5, .workers = count };
+        }
+        return out;
+    }
+    pub fn save(m: *Metrics, path: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(rt.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        m.mutex.lock();
+        const saved = blk: {
+            defer m.mutex.unlock();
+            const workers_out = try a.alloc(SavedWorker, m.workers_map.count());
+            var it = m.workers_map.valueIterator();
+            var i: usize = 0;
+            while (it.next()) |w| : (i += 1) {
+                workers_out[i] = .{ .id = w.id, .name = try a.dupe(u8, w.name.text()), .agent = try a.dupe(u8, w.agent.text()), .ex1 = try a.dupe(u8, w.ex1.text()), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff };
+            }
+            break :blk Saved{ .totals = m.total, .workers = workers_out, .blocks = try a.dupe(Block, m.blocks_list.items), .chart = try a.dupe(Point, m.points.items) };
+        };
+        try rt.atomicFile(path, try rt.json(a, saved));
+    }
+    pub fn load(m: *Metrics, path: []const u8) !void {
+        const bytes = rt.readFile(rt.alloc, path, 32 * 1024 * 1024) catch |e| {
+            if (e == error.FileNotFound) return;
+            return e;
+        };
+        defer rt.alloc.free(bytes);
+        var saved = try std.json.parseFromSlice(Saved, rt.alloc, bytes, .{ .allocate = .alloc_always });
+        defer saved.deinit();
+        if (saved.value.version != 1 or saved.value.workers.len > 4096 or saved.value.blocks.len > 4096 or saved.value.chart.len > 2880) return error.InvalidStatsSnapshot;
+        m.total = saved.value.totals;
+        for (saved.value.workers) |w| {
+            try m.workers_map.put(w.id, .{ .id = w.id, .name = Label.init(w.name), .agent = Label.init(w.agent), .ex1 = Label.init(w.ex1), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff, .active = false });
+        }
+        try m.blocks_list.appendSlice(saved.value.blocks);
+        try m.points.appendSlice(saved.value.chart);
+    }
+};

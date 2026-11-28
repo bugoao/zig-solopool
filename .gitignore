@@ -1,0 +1,9 @@
+.zig-cache/
+zig-out/
+tools/
+data/
+artifacts/
+config.local.json
+/config.json
+node_modules/
+__pycache__/

@@ -1,0 +1,214 @@
+const std = @import("std");
+pub const Allocator = std.mem.Allocator;
+pub const List = std.array_list.Managed;
+pub var io: std.Io = undefined;
+pub var alloc: Allocator = std.heap.smp_allocator;
+pub var stopping: std.atomic.Value(bool) = .init(false);
+pub var debug: bool = false;
+pub const Mutex = struct {
+    inner: std.Io.Mutex = .init,
+    pub fn lock(m: *Mutex) void {
+        m.inner.lockUncancelable(io);
+    }
+    pub fn unlock(m: *Mutex) void {
+        m.inner.unlock(io);
+    }
+};
+pub fn now() i64 {
+    return @intCast(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, 1_000_000));
+}
+pub fn mono() i64 {
+    return @intCast(@divFloor(std.Io.Timestamp.now(io, .awake).nanoseconds, 1_000_000));
+}
+pub fn sleep(ms: i64) void {
+    std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {};
+}
+pub fn timeout(ms: i64) std.Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+}
+pub fn json(a: Allocator, value: anytype) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, value, .{});
+}
+pub fn parse(a: Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .max_value_len = 32 * 1024 * 1024 });
+}
+pub fn get(v: std.json.Value, key: []const u8) std.json.Value {
+    return if (v == .object) v.object.get(key) orelse .null else .null;
+}
+pub fn str(v: std.json.Value) []const u8 {
+    return if (v == .string) v.string else "";
+}
+pub fn int(v: std.json.Value, fallback: i64) i64 {
+    return if (v == .integer) v.integer else fallback;
+}
+pub fn num(v: std.json.Value, fallback: f64) f64 {
+    return switch (v) {
+        .integer => @floatFromInt(v.integer),
+        .float => v.float,
+        else => fallback,
+    };
+}
+pub fn boolean(v: std.json.Value, fallback: bool) bool {
+    return if (v == .bool) v.bool else fallback;
+}
+pub fn readFile(a: Allocator, path: []const u8, limit: usize) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
+}
+pub fn mkdir(path: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, path);
+}
+pub fn remove(path: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+}
+pub fn atomicFile(path: []const u8, bytes: []const u8) !void {
+    const tmp = try std.fmt.allocPrint(alloc, "{s}.tmp", .{path});
+    defer alloc.free(tmp);
+    const file = try std.Io.Dir.cwd().createFile(io, tmp, .{});
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
+    }
+    try std.Io.Dir.rename(.cwd(), tmp, .cwd(), path, io);
+}
+var log_mutex: Mutex = .{};
+pub fn log(comptime event: []const u8, value: anytype) void {
+    const payload = json(alloc, value) catch return;
+    defer alloc.free(payload);
+    const line = std.fmt.allocPrint(alloc, "{d} {s} {s}\n", .{ now(), event, payload }) catch return;
+    defer alloc.free(line);
+    log_mutex.lock();
+    defer log_mutex.unlock();
+    std.Io.File.stderr().writeStreamingAll(io, line) catch {};
+}
+
+pub const Stream = std.Io.net.Stream;
+pub fn connect(host: []const u8, port: u16, ms: i64) !Stream {
+    if (@import("builtin").os.tag == .windows) {
+        const Result = union(enum) { stream: anyerror!Stream, expired: void };
+        var buffer: [2]Result = undefined;
+        var select: std.Io.Select(Result) = .init(io, &buffer);
+        defer {
+            while (select.cancel()) |result| {
+                switch (result) {
+                    .stream => |s| {
+                        if (s) |opened| close(opened) else |_| {}
+                    },
+                    .expired => {},
+                }
+            }
+        }
+        try select.concurrent(.stream, connectOne, .{ host, port });
+        try select.concurrent(.expired, timer, .{ms});
+        return switch (try select.await()) {
+            .stream => |s| s,
+            .expired => error.Timeout,
+        };
+    }
+    const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp, .timeout = timeout(ms) };
+    if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
+    return (try std.Io.net.HostName.init(host)).connect(io, port, options);
+}
+fn connectOne(host: []const u8, port: u16) anyerror!Stream {
+    const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
+    if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
+    return (try std.Io.net.HostName.init(host)).connect(io, port, options);
+}
+pub fn read(s: Stream, dest: []u8, ms: i64) !usize {
+    if (@import("builtin").os.tag == .windows) return readWindows(s, dest, ms);
+    var slices = [_][]u8{dest};
+    return (try (try io.operateTimeout(.{ .net_read = .{ .socket_handle = s.socket.handle, .data = &slices } }, timeout(ms))).net_read).data_len;
+}
+fn readWindows(s: Stream, dest: []u8, ms: i64) !usize {
+    const w = std.os.windows;
+    // AFD_POLL_INFO with one handle. Polling has no stream side effects;
+    // cancelling RECEIVE itself can consume bytes before returning Canceled.
+    const Handle = extern struct { handle: w.HANDLE, events: u32, status: w.NTSTATUS };
+    const Poll = extern struct { timeout: i64, count: u32, exclusive: u32, handles: [1]Handle };
+    var poll: Poll = .{ .timeout = -@as(i64, @intCast(@max(1, ms))) * 10000, .count = 1, .exclusive = 0, .handles = .{.{ .handle = s.socket.handle, .events = 0x39, .status = .SUCCESS }} };
+    const result = (try io.operate(.{ .device_io_control = .{
+        .file = .{ .handle = s.socket.handle, .flags = .{ .nonblocking = true } },
+        .code = w.IOCTL.AFD.POLL,
+        .in = std.mem.asBytes(&poll),
+        .out = std.mem.asBytes(&poll),
+    } })).device_io_control;
+    if (result.u.Status == .TIMEOUT or result.u.Status == .IO_TIMEOUT or poll.count == 0 or poll.handles[0].events == 0) return error.Timeout;
+    if (result.u.Status != .SUCCESS) return error.ReadFailed;
+    // Each stream has one reader. Read readiness remains valid until that
+    // reader consumes it; protect the actual receive from cancellation races.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    return readOne(s, dest);
+}
+fn readOne(s: Stream, dest: []u8) anyerror!usize {
+    var slices = [_][]u8{dest};
+    return s.read(io, &slices);
+}
+fn writeOne(s: Stream, bytes: []const u8) anyerror!usize {
+    return try (try io.operate(.{ .net_write = .{ .socket_handle = s.socket.handle, .data = &.{bytes} } })).net_write;
+}
+fn timer(ms: i64) void {
+    std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {};
+}
+/// Zig 0.17 Threaded does not implement concurrent net_read/net_write batches on
+/// Windows. Cancel the synchronous operation and join it before reusing buffers.
+fn timed(comptime operation: anytype, args: anytype, ms: i64) !usize {
+    const Result = union(enum) { value: anyerror!usize, expired: void };
+    var buffer: [2]Result = undefined;
+    var select: std.Io.Select(Result) = .init(io, &buffer);
+    defer select.cancelDiscard();
+    try select.concurrent(.value, operation, args);
+    try select.concurrent(.expired, timer, .{ms});
+    switch (try select.await()) {
+        .value => |v| return v,
+        .expired => {
+            // Cancellation can race with a successful read/write. Those bytes
+            // have already moved: discarding the completion loses input (or
+            // retries output). Join and inspect it before reporting a timeout.
+            while (select.cancel()) |result| switch (result) {
+                .value => |value| return value catch |err| return if (err == error.Canceled) error.Timeout else err,
+                .expired => {},
+            };
+            return error.Timeout;
+        },
+    }
+}
+fn completeOnCancel(dest: *u8) anyerror!usize {
+    std.Io.sleep(io, .fromMilliseconds(5000), .awake) catch {};
+    dest.* = 42;
+    return 1;
+}
+test "timed I/O retains a successful completion returned during cancellation" {
+    io = std.testing.io;
+    var byte: u8 = 0;
+    try std.testing.expectEqual(@as(usize, 1), try timed(completeOnCancel, .{&byte}, 1));
+    try std.testing.expectEqual(@as(u8, 42), byte);
+}
+pub fn readAll(s: Stream, dest: []u8, ms: i64) !void {
+    const deadline = mono() + ms;
+    var pos: usize = 0;
+    while (pos < dest.len) {
+        const remaining = deadline - mono();
+        if (remaining <= 0) return error.Timeout;
+        const n = try read(s, dest[pos..], remaining);
+        if (n == 0) return error.EndOfStream;
+        pos += n;
+    }
+}
+pub fn write(s: Stream, bytes: []const u8, ms: i64) !void {
+    const deadline = mono() + ms;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const remaining = deadline - mono();
+        if (remaining <= 0) return error.Timeout;
+        const n = if (@import("builtin").os.tag == .windows) try timed(writeOne, .{ s, bytes[pos..] }, remaining) else try (try io.operateTimeout(.{ .net_write = .{ .socket_handle = s.socket.handle, .data = &.{bytes[pos..]} } }, timeout(remaining))).net_write;
+        if (n == 0) return error.EndOfStream;
+        pos += n;
+    }
+}
+pub fn close(s: Stream) void {
+    s.close(io);
+}
+pub fn shutdown(s: Stream) void {
+    if (@import("builtin").os.tag != .windows) s.shutdown(io, .both) catch {};
+}

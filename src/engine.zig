@@ -1,0 +1,409 @@
+const std = @import("std");
+const rt = @import("runtime.zig");
+const btc = @import("bitcoin.zig");
+const Config = @import("config.zig").Config;
+const Rpc = @import("rpc.zig").Rpc;
+pub const Job = @import("job.zig").Job;
+const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64) };
+pub const Snapshot = struct { ready: bool, rpc: bool, height: u32, jobId: u64, source: []const u8, transactions: usize, transactionBytes: usize, retainedJobs: usize, retainedBytes: usize, networkDifficulty: f64, fast: bool, lastRefreshMs: i64, epoch: u64 };
+pub const Engine = struct {
+    config: *const Config,
+    rpc: *Rpc,
+    mutex: rt.Mutex = .{},
+    refresh_mutex: rt.Mutex = .{},
+    rpc_refresh_mutex: rt.Mutex = .{},
+    entries: rt.List(Entry),
+    current: ?*Job = null,
+    verified: ?*Job = null,
+    counter: std.atomic.Value(u64) = .init(0),
+    epoch: u64 = 0,
+    online: bool = false,
+    failure_since: ?i64 = null,
+    last_refresh: i64 = 0,
+    notify_context: ?*anyopaque = null,
+    notify: ?*const fn (*anyopaque, *Job, bool) void = null,
+    refresh_requested: std.atomic.Value(bool) = .init(false),
+    assignment_refresh_requested: std.atomic.Value(bool) = .init(false),
+    zmq_requested: std.atomic.Value(bool) = .init(false),
+    zmq_notifications: std.atomic.Value(u64) = .init(0),
+    activity: @import("activity.zig").Feed = .{},
+    longpoll: ?std.Thread = null,
+    maintenance: ?std.Thread = null,
+    longpoll_id: []const u8 = "",
+    pub fn init(c: *const Config, r: *Rpc) Engine {
+        var e: Engine = .{ .config = c, .rpc = r, .entries = rt.List(Entry).init(rt.alloc) };
+        rt.io.random(&e.activity.salt);
+        return e;
+    }
+    pub fn deinit(e: *Engine) void {
+        for (e.entries.items) |entry| entry.job.release();
+        e.entries.deinit();
+        if (e.verified) |v| v.release();
+        if (e.longpoll_id.len > 0) rt.alloc.free(e.longpoll_id);
+    }
+    pub fn nextId(e: *Engine) u64 {
+        return e.counter.fetchAdd(1, .monotonic) + 1;
+    }
+    pub fn acquire(e: *Engine) ?*Job {
+        e.mutex.lock();
+        defer e.mutex.unlock();
+        if (!e.availableLocked()) return null;
+        return if (e.current) |j| j.retain() else null;
+    }
+    fn availableLocked(e: *Engine) bool {
+        return e.current != null and (e.online or (e.failure_since != null and rt.mono() - e.failure_since.? < e.config.bitcoind.failure_grace_ms));
+    }
+    pub fn live(e: *Engine, id: u64) bool {
+        e.mutex.lock();
+        defer e.mutex.unlock();
+        if (!e.availableLocked()) return false;
+        for (e.entries.items) |entry| {
+            if (entry.job.id == id and entry.expires > rt.mono()) return true;
+        }
+        return false;
+    }
+    pub fn snapshot(e: *Engine) Snapshot {
+        e.mutex.lock();
+        defer e.mutex.unlock();
+        const j = e.current;
+        return .{ .ready = e.online and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.txids.len else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
+    }
+    fn retainedBytesLocked(e: *Engine) usize {
+        var total: usize = 0;
+        for (e.entries.items, 0..) |entry, i| {
+            var seen = false;
+            for (e.entries.items[0..i]) |old| {
+                if (old.job.txs == entry.job.txs) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) total += entry.job.txs.raw.len;
+        }
+        return total;
+    }
+    fn pruneLocked(e: *Engine) void {
+        const now = rt.mono();
+        var i: usize = 0;
+        while (i < e.entries.items.len) {
+            if (e.entries.items[i].job != e.current and e.entries.items[i].expires <= now) {
+                const old = e.entries.orderedRemove(i);
+                old.job.release();
+            } else i += 1;
+        }
+        const max_count = @as(usize, e.config.runtime.keep_old_jobs) + e.config.runtime.max_retired_jobs + 1;
+        while (e.entries.items.len > max_count or (e.retainedBytesLocked() > e.config.runtime.max_retained_transaction_bytes and e.entries.items.len > 1)) {
+            const old = e.entries.orderedRemove(0);
+            if (old.job == e.current) {
+                e.entries.insert(0, old) catch {};
+                break;
+            }
+            old.job.release();
+        }
+    }
+    /// Caller holds refresh_mutex; takes ownership only on successful publication.
+    fn publish(e: *Engine, j: *Job, authoritative: bool, resume_work: bool, reissue: bool) !bool {
+        e.mutex.lock();
+        if (e.current) |old| {
+            if (!resume_work and !reissue and std.mem.eql(u8, &old.fingerprint, &j.fingerprint)) {
+                e.mutex.unlock();
+                return false;
+            }
+            if (!authoritative and !reissue and old.fast) {
+                e.mutex.unlock();
+                return false;
+            }
+            if (!resume_work and authoritative and old.fast and j.height < old.height and rt.mono() - old.created_ms < e.config.bitcoind.p2p_fast_job_timeout_ms) {
+                e.mutex.unlock();
+                return false;
+            }
+        }
+        const clean = resume_work or (if (e.current) |old| !std.mem.eql(u8, &old.prev, &j.prev) or !j.submit_old else true);
+        j.clean = clean;
+        e.entries.ensureUnusedCapacity(1) catch |err| {
+            e.mutex.unlock();
+            return err;
+        };
+        const expires = rt.mono() + @as(i64, e.config.runtime.retired_job_max_age_secs) * 1000;
+        for (e.entries.items) |*entry| {
+            entry.expires = @min(entry.expires, expires);
+        }
+        e.entries.appendAssumeCapacity(.{ .job = j });
+        e.current = j;
+        e.epoch += 1;
+        e.pruneLocked();
+        if (authoritative) {
+            if (e.verified) |old| old.release();
+            e.verified = j.retain();
+        }
+        const hook = e.notify;
+        const context = e.notify_context;
+        e.mutex.unlock();
+        if (hook) |f| f(context.?, j, clean);
+        rt.log("job_published", .{ .id = j.id, .height = j.height, .source = j.source, .transactions = j.txs.txids.len, .clean = clean, .peer = j.peer });
+        return true;
+    }
+    pub fn refresh(e: *Engine, source: []const u8) !void {
+        e.rpc_refresh_mutex.lock();
+        defer e.rpc_refresh_mutex.unlock();
+        e.mutex.lock();
+        const request_epoch = e.epoch;
+        e.mutex.unlock();
+        try e.rpc.guard();
+        var response = try e.rpc.regular("getblocktemplate", .{.{ .rules = [_][]const u8{"segwit"} }});
+        defer response.deinit();
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
+        const result = rt.get(response.value, "result");
+        e.mutex.lock();
+        const superseded = e.epoch != request_epoch and !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
+        e.mutex.unlock();
+        if (superseded) {
+            e.refresh_requested.store(true, .release);
+            return;
+        }
+        try e.applyResponse(result, source);
+    }
+    fn applyResponse(e: *Engine, result: std.json.Value, source: []const u8) !void {
+        e.mutex.lock();
+        const reuse = if (e.verified) |v| v.txs.retain() else null;
+        e.mutex.unlock();
+        defer if (reuse) |v| v.release();
+        const j = try Job.fromGbt(e.config, result, e.nextId(), reuse, source);
+        errdefer j.release();
+        e.activity.confirm(j.prev, j.height - 1);
+        const lp = rt.str(rt.get(result, "longpollid"));
+        const lp_copy = try rt.alloc.dupe(u8, lp);
+        e.mutex.lock();
+        const resume_work = e.current != null and !e.availableLocked();
+        if (e.longpoll_id.len > 0) rt.alloc.free(e.longpoll_id);
+        e.longpoll_id = lp_copy;
+        e.online = true;
+        e.failure_since = null;
+        e.last_refresh = rt.now();
+        e.mutex.unlock();
+        // After grace expires clients can have discarded every assignment.
+        // An unchanged GBT must still receive a new public id and clean notify.
+        if (!try e.publish(j, true, resume_work, false)) j.release();
+    }
+    fn failed(e: *Engine, err: anyerror) void {
+        e.mutex.lock();
+        e.online = false;
+        if (e.failure_since == null) e.failure_since = rt.mono();
+        const permanent = !(err == error.RpcTimeout or err == error.RpcHttpError or err == error.RpcRejected or err == error.ConnectionRefused or err == error.ConnectionResetByPeer or err == error.ConnectionTimedOut or err == error.HttpConnectionClosing or err == error.ReadFailed or err == error.UnexpectedEndOfStream);
+        if (permanent) e.failure_since = rt.mono() - e.config.bitcoind.failure_grace_ms;
+        e.mutex.unlock();
+        rt.log("template_refresh_failed", .{ .reason = @errorName(err) });
+    }
+    pub fn start(e: *Engine) !void {
+        try e.refresh("startup");
+        e.maintenance = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, maintenanceLoop, .{e});
+        e.longpoll = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, longpollLoop, .{e});
+    }
+    pub fn join(e: *Engine) void {
+        if (e.maintenance) |t| {
+            t.join();
+            e.maintenance = null;
+        }
+        if (e.longpoll) |t| {
+            t.join();
+            e.longpoll = null;
+        }
+    }
+    fn maintenanceLoop(e: *Engine) void {
+        var retry_at: ?i64 = null;
+        var retry_delay: i64 = 250;
+        while (!rt.stopping.load(.acquire)) {
+            e.mutex.lock();
+            e.pruneLocked();
+            const fast = if (e.current) |j| j.fast else false;
+            const fast_expired = fast and rt.mono() - e.current.?.created_ms >= e.config.bitcoind.p2p_fast_job_timeout_ms;
+            e.mutex.unlock();
+            const requested = e.refresh_requested.swap(false, .acq_rel);
+            const assignments = e.assignment_refresh_requested.swap(false, .acq_rel);
+            const zmq = e.zmq_requested.swap(false, .acq_rel);
+            if (fast_expired) e.fallback() catch |err| e.failed(err);
+            const retry_due = if (retry_at) |due| rt.mono() >= due else false;
+            if (requested or zmq or fast_expired or retry_due) {
+                e.refresh(if (zmq) "zmq" else if (fast_expired) "fast_timeout" else if (retry_due) "rpc_retry" else "event") catch |err| {
+                    e.failed(err);
+                    retry_at = rt.mono() + retry_delay;
+                    retry_delay = @min(retry_delay * 2, 5000);
+                    rt.sleep(50);
+                    continue;
+                };
+                retry_at = null;
+                retry_delay = 250;
+            }
+            if (assignments) e.reissueAssignments() catch |err| rt.log("assignment_reissue_failed", .{ .reason = @errorName(err) });
+            rt.sleep(50);
+        }
+    }
+    fn fallback(e: *Engine) !void {
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
+        e.mutex.lock();
+        const current = e.current orelse {
+            e.mutex.unlock();
+            return;
+        };
+        if (!current.fast or rt.mono() - current.created_ms < e.config.bitcoind.p2p_fast_job_timeout_ms) {
+            e.mutex.unlock();
+            return;
+        }
+        const verified = if (e.verified) |j| j.retain() else {
+            e.mutex.unlock();
+            return;
+        };
+        e.mutex.unlock();
+        defer verified.release();
+        const replacement = try verified.reissue(e.nextId());
+        errdefer replacement.release();
+        if (!try e.publish(replacement, true, false, false)) replacement.release();
+    }
+    fn reissueAssignments(e: *Engine) !void {
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
+        const old = e.acquire() orelse return;
+        defer old.release();
+        const replacement = try old.reissue(e.nextId());
+        errdefer replacement.release();
+        replacement.source = "vardiff";
+        replacement.fast = old.fast;
+        replacement.peer = old.peer;
+        replacement.submit_old = true;
+        if (old.fast) replacement.created_ms = old.created_ms;
+        if (!try e.publish(replacement, !old.fast, false, true)) replacement.release();
+    }
+    fn longpollLoop(e: *Engine) void {
+        while (!rt.stopping.load(.acquire)) {
+            e.longpollOnce() catch |err| {
+                if (!rt.stopping.load(.acquire)) {
+                    e.failed(err);
+                    e.refresh_requested.store(true, .release);
+                }
+                rt.sleep(200);
+            };
+        }
+    }
+
+    fn longpollOnce(e: *Engine) !void {
+        const id = blk: {
+            e.mutex.lock();
+            defer e.mutex.unlock();
+            if (!e.online) break :blk try rt.alloc.dupe(u8, "");
+            break :blk try rt.alloc.dupe(u8, e.longpoll_id);
+        };
+        defer rt.alloc.free(id);
+        if (id.len == 0) {
+            rt.sleep(200);
+            return;
+        }
+        var response = try e.rpc.longpoll(.{.{ .rules = [_][]const u8{"segwit"}, .longpollid = id }});
+        defer response.deinit();
+        if (rt.stopping.load(.acquire)) return;
+        try e.rpc.guard();
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
+        const result = rt.get(response.value, "result");
+        e.mutex.lock();
+        const superseded = !std.mem.eql(u8, e.longpoll_id, id) and !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
+        e.mutex.unlock();
+        if (!superseded) try e.applyResponse(result, "longpoll");
+    }
+    /// No RPC or miner socket writes in the speculative header path.
+    pub fn fastHeader(e: *Engine, h: [80]u8, peer: []const u8) !bool {
+        const network = try e.config.chain();
+        const hash = btc.hash(&h);
+        const version = std.mem.readInt(u32, h[0..4], .little);
+        const time = std.mem.readInt(u32, h[68..72], .little);
+        const bits = std.mem.readInt(u32, h[72..76], .little);
+        const proof_target = btc.target(bits) catch return false;
+        const pow_limit = if (network == .regtest) (@as(u256, 1) << 255) - 1 else (@as(u256, 1) << 224) - 1;
+        if (proof_target > pow_limit or !btc.meets(hash, proof_target) or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return false;
+        e.activity.remember(hash, peer);
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
+        e.mutex.lock();
+        const verified = if (e.verified) |v| v.retain() else {
+            e.mutex.unlock();
+            return false;
+        };
+        const ready = e.online;
+        e.mutex.unlock();
+        defer verified.release();
+        // Record a real announcement even when GBT won the race to this tip.
+        if (std.mem.eql(u8, &hash, &verified.prev)) {
+            e.activity.record(hash, verified.height - 1, peer, false, true);
+            return false;
+        }
+        if (!ready or verified.height == 0x7fffffff or !std.mem.eql(u8, h[4..36], &verified.prev) or bits != verified.bits or time < verified.min_time or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200 or !btc.meets(hash, try btc.target(bits))) return false;
+        if (network == .mainnet and @as(i32, @bitCast(version)) < 4) return false;
+        if (network == .testnet or (network == .regtest and !e.config.p2p.allow_regtest_fast) or verified.required != 0 or (verified.height + 1) % 2016 == 0) {
+            e.activity.record(hash, verified.height, peer, false, false);
+            return false;
+        }
+        const min_time = @max(verified.min_time, time + 1);
+        const now: u32 = @intCast(@divFloor(rt.now(), 1000));
+        const j = try Job.empty(e.config, e.nextId(), verified.height + 1, verified.version, bits, @max(now, min_time), min_time, hash, peer);
+        errdefer j.release();
+        const published = try e.publish(j, false, false, false);
+        if (!published) j.release();
+        e.activity.record(hash, verified.height, peer, published, false);
+        return published;
+    }
+};
+
+test "unchanged GBT republishes clean work after RPC grace expires" {
+    const fixtures = @import("job_tests.zig");
+    var c = fixtures.setup();
+    c.bitcoind.failure_grace_ms = 500;
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    try e.applyResponse(parsed.value, "test");
+    const original = e.current.?.retain();
+    defer original.release();
+    e.online = false;
+    e.failure_since = rt.mono() - 501;
+    try std.testing.expect(e.acquire() == null);
+    try e.applyResponse(parsed.value, "test");
+    try std.testing.expect(e.current.?.id != original.id);
+    try std.testing.expect(e.current.?.clean);
+    try std.testing.expectEqualSlices(u8, &original.fingerprint, &e.current.?.fingerprint);
+    const resumed_id = e.current.?.id;
+    try e.applyResponse(parsed.value, "test");
+    try std.testing.expectEqual(resumed_id, e.current.?.id);
+    try std.testing.expectEqual(@as(u64, 2), e.epoch);
+}
+
+test "assignment reissues preserve targets payload ownership and fast deadline without RPC" {
+    const fixtures = @import("job_tests.zig");
+    const c = fixtures.setup();
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    try e.applyResponse(parsed.value, "test");
+    const original = e.current.?.retain();
+    defer original.release();
+    const refreshed = e.last_refresh;
+    for (0..32) |_| {
+        try e.reissueAssignments();
+        try std.testing.expect(!e.current.?.clean);
+        try std.testing.expect(e.current.?.parent == original);
+        try std.testing.expect(e.current.?.txs == original.txs);
+    }
+    try std.testing.expectEqual(refreshed, e.last_refresh);
+    e.current.?.fast = true;
+    e.current.?.created_ms = rt.mono() - 400;
+    const deadline_start = e.current.?.created_ms;
+    try e.reissueAssignments();
+    try std.testing.expect(e.current.?.fast);
+    try std.testing.expectEqual(deadline_start, e.current.?.created_ms);
+}

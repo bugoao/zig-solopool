@@ -1,0 +1,11 @@
+*
+!deploy/
+deploy/*
+!deploy/Dockerfile
+!zig-out/
+zig-out/*
+!zig-out/linux/
+zig-out/linux/*
+!zig-out/linux/bin/
+zig-out/linux/bin/*
+!zig-out/linux/bin/zig-solopool

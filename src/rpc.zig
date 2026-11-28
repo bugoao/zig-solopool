@@ -1,0 +1,93 @@
+const std = @import("std");
+const rt = @import("runtime.zig");
+const Config = @import("config.zig").Config;
+pub const Rpc = struct {
+    config: *const Config,
+    client: std.http.Client,
+    pub fn init(config: *const Config) Rpc {
+        return .{ .config = config, .client = .{ .allocator = rt.alloc, .io = rt.io } };
+    }
+    pub fn deinit(r: *Rpc) void {
+        r.client.deinit();
+    }
+    fn wait(ms: ?i64) void {
+        const deadline = if (ms) |value| rt.mono() + value else std.math.maxInt(i64);
+        while (!rt.stopping.load(.acquire) and rt.mono() < deadline) std.Io.sleep(rt.io, .fromMilliseconds(@min(50, deadline - rt.mono())), .awake) catch {
+            return;
+        };
+    }
+    fn fetch(r: *Rpc, payload: []const u8, auth: []const u8, writer: *std.Io.Writer) anyerror!std.http.Client.FetchResult {
+        return r.client.fetch(.{ .location = .{ .url = r.config.bitcoind.rpc_url }, .method = .POST, .payload = payload, .response_writer = writer, .redirect_behavior = .unhandled, .headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } } });
+    }
+    pub fn call(r: *Rpc, method: []const u8, params: anytype, ms: ?i64) !std.json.Parsed(std.json.Value) {
+        const payload = try rt.json(rt.alloc, .{ .jsonrpc = "2.0", .id = @as(u32, 1), .method = method, .params = params });
+        defer rt.alloc.free(payload);
+        const credentials = if (r.config.bitcoind.rpc_cookie_file.len > 0) try rt.readFile(rt.alloc, r.config.bitcoind.rpc_cookie_file, 4096) else try std.fmt.allocPrint(rt.alloc, "{s}:{s}", .{ r.config.bitcoind.rpc_user, r.config.bitcoind.rpc_password });
+        defer rt.alloc.free(credentials);
+        const trimmed = std.mem.trim(u8, credentials, "\r\n ");
+        const encoder = std.base64.standard.Encoder;
+        const auth = try rt.alloc.alloc(u8, 6 + encoder.calcSize(trimmed.len));
+        defer rt.alloc.free(auth);
+        @memcpy(auth[0..6], "Basic ");
+        _ = encoder.encode(auth[6..], trimmed);
+        var output = std.Io.Writer.Allocating.init(rt.alloc);
+        defer output.deinit();
+        const Choice = union(enum) { response: anyerror!std.http.Client.FetchResult, expired: void };
+        var buffer: [2]Choice = undefined;
+        var select: std.Io.Select(Choice) = .init(rt.io, &buffer);
+        defer select.cancelDiscard();
+        try select.concurrent(.response, fetch, .{ r, payload, auth, &output.writer });
+        try select.concurrent(.expired, wait, .{ms});
+        const response = switch (try select.await()) {
+            .expired => return error.RpcTimeout,
+            .response => |result| try result,
+        };
+        if (output.written().len > 32 * 1024 * 1024) return error.RpcResponseTooLarge;
+        if (response.status != .ok and output.written().len == 0) {
+            rt.log("rpc_http_error", .{ .method = method, .status = @backingInt(response.status) });
+            return error.RpcHttpError;
+        }
+        var parsed = rt.parse(rt.alloc, output.written()) catch |err| {
+            // Core's overloaded work queue replies with plain text and 503.
+            // Treat it as a temporary HTTP failure, preserving RPC grace.
+            if (response.status != .ok) return error.RpcHttpError;
+            return err;
+        };
+        errdefer parsed.deinit();
+        const rpc_error = rt.get(parsed.value, "error");
+        if (rpc_error != .null) {
+            rt.log("rpc_rejected", .{ .method = method, .code = rt.int(rt.get(rpc_error, "code"), 0), .message = rt.str(rt.get(rpc_error, "message")) });
+            return error.RpcRejected;
+        }
+        if (response.status != .ok) return error.RpcHttpError;
+        return parsed;
+    }
+    pub fn regular(r: *Rpc, method: []const u8, params: anytype) !std.json.Parsed(std.json.Value) {
+        return r.call(method, params, r.config.bitcoind.rpc_timeout_ms);
+    }
+    pub fn longpoll(r: *Rpc, params: anytype) !std.json.Parsed(std.json.Value) {
+        // Idle longpoll is healthy. Cancel only for shutdown or transport error,
+        // so abandoned requests cannot accumulate in Core's RPC work queue.
+        return r.call("getblocktemplate", params, null);
+    }
+    pub fn guard(r: *Rpc) !void {
+        var response = try r.regular("getblockchaininfo", .{});
+        defer response.deinit();
+        const result = rt.get(response.value, "result");
+        const expected = switch (try r.config.chain()) {
+            .mainnet => "main",
+            .testnet => "test",
+            .regtest => "regtest",
+        };
+        if (!std.mem.eql(u8, rt.str(rt.get(result, "chain")), expected)) return error.ChainMismatch;
+        if (rt.boolean(rt.get(result, "initialblockdownload"), true)) return error.InitialBlockDownload;
+        var genesis = try r.regular("getblockhash", .{@as(u32, 0)});
+        defer genesis.deinit();
+        const known = switch (try r.config.chain()) {
+            .mainnet => "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+            .testnet => "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+            .regtest => "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+        };
+        if (!std.mem.eql(u8, rt.str(rt.get(genesis.value, "result")), known)) return error.GenesisMismatch;
+    }
+};

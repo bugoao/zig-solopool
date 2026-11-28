@@ -1,0 +1,53 @@
+# Zig SoloPool on UmbrelOS.
+#
+# Bitcoin Core runs in another Umbrel app container. Both containers join the
+# external umbrel_main_network so Core is reached by container DNS rather than
+# by 127.0.0.1.
+#
+# Before starting, edit config.umbrel.json and replace the RPC credentials,
+# fixed payout address, and management UUID. Replace the image owner/repository
+# and release SHA below; keep the immutable SHA tag for production rollouts.
+#
+#   docker compose -f docker-compose.umbrel.yml pull
+#   docker compose -f docker-compose.umbrel.yml up -d
+#
+# Common Bitcoin app service names on Umbrel include:
+#   bitcoin_bitcoind_1          (official Bitcoin app)
+#   libre-relay_bitcoind_1      (Libre Relay)
+#   bitcoin-knots_bitcoind_1    (Knots variant)
+
+services:
+  zig-solopool:
+    image: ghcr.io/<owner>/<repo>:sha-REPLACE_WITH_RELEASE_SHA
+    container_name: zig-solopool
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "3333:3333"   # Stratum V1
+      - "7152:7152"   # Dashboard and JSON API
+    volumes:
+      - ./config.umbrel.json:/etc/zig-solopool/config.json:ro
+      # Stats, peer state and pending/failed block submissions survive restart.
+      - zig-solopool-data:/data
+    networks:
+      - umbrel_main_network
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7152/readyz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  zig-solopool-data:
+    name: zig-solopool-data
+
+networks:
+  umbrel_main_network:
+    external: true
+    name: umbrel_main_network
