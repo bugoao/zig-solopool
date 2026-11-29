@@ -234,6 +234,7 @@ def run(args):
                          "failure_grace_ms": 500,
                          "p2p_fast_job_timeout_ms": 1000, "zmq_block_urls": [f"tcp://127.0.0.1:{zmq_port}"]},
             "stratum": {"listen_port": stratum_port, "extranonce1_size": 4, "extranonce2_size": 8, "idle_timeout_secs": 180,
+                        "max_connections": 1,
                         "public_url": "stratum+tcp://private-pool.example.invalid:3333"},
             "coinbase": {"address": payout, "message": "ZigSolo-regression", "segwit_commitment": True},
             "difficulty": {"min": 1e-12, "max": 1e12, "default": 1e-12, "retarget_time_secs": 2},
@@ -249,11 +250,19 @@ def run(args):
         def connect_miner():
             if pool.poll() is not None:
                 raise AssertionError(f"Pool exited {pool.returncode}; see {artifact_dir / 'pool.log'}")
-            return Miner(stratum_port)
+            return Miner(stratum_port, payout + ".privacy-worker")
 
         miner = until(connect_miner, description="Zig Stratum listening")
         miners.append(miner)
         job = miner.initialize()
+        # Legacy max_connections is accepted but must not restrict live connections.
+        extra = Miner(stratum_port, "legacy-limit-ignored.worker")
+        miners.append(extra)
+        extra.initialize()
+        assert extra.ex1 != miner.ex1
+        extra.close()
+        miners.remove(extra)
+        checked("legacy_connection_limit_does_not_restrict_stratum")
         base = f"http://127.0.0.1:{api_port}"
         def public(path):
             with urllib.request.urlopen(base + path, timeout=10) as response:
@@ -316,7 +325,7 @@ def run(args):
             assert error.code == 403
         checked("management_page_authentication_and_csrf")
         peer_rows = until(lambda: [p for p in manage("peers") if p["state"] == "ready"], description="real Core P2P handshake")
-        until(lambda: "zmq_ready" in (artifact_dir / "pool.log").read_text(), description="real Core ZMQ handshake")
+        until(lambda: "ZMQ connected" in (artifact_dir / "pool.log").read_text(), description="real Core ZMQ handshake")
         assert any("ZigSolo" in p.get("subver", "") for p in rpc("getpeerinfo"))
         checked("real_bitcoin_core_p2p_handshake", {"peer": peer_rows[0]["peer"], "state": peer_rows[0]["state"]})
         assert Miner.previous_hash(job) == rpc("getbestblockhash"), job
@@ -343,7 +352,7 @@ def run(args):
         duplicate_share, duplicate_hash, _, _ = retarget.solve(easier_job, extra_seed=30, want_block=False)
         assert duplicate_hash == old_hash
         assert retarget.request("mining.submit", duplicate_share)["error"][0] == 22
-        weighted = [s for s in public("/api/shares") if s["worker"] == retarget.name and s["hash"] == old_hash]
+        weighted = [s for s in public("/api/shares") if s["extranonce1"] == retarget.ex1.hex() and s["hash"] == old_hash]
         assert weighted[0]["assignedDifficulty"] == 1e-12
         assert proxy.regular_gbt_calls == initial_count
         retarget.close()
@@ -386,6 +395,26 @@ def run(args):
         commitment = witness_commitment(block)
         assert block["tx"][0]["vout"][-1]["scriptPubKey"]["hex"] == commitment
         checked("stratum_empty_block_accepted_fixed_payout_and_witness", {"hash": found_hash, "height": block["height"], "payout": payout, "commitment": commitment, "version": block["versionHex"]})
+
+        def assert_public_identity(value):
+            if isinstance(value, dict):
+                assert not {"name", "worker", "sessionId", "peer", "ip"}.intersection(value), value
+                for item in value.values():
+                    assert_public_identity(item)
+            elif isinstance(value, list):
+                for item in value:
+                    assert_public_identity(item)
+            elif isinstance(value, str):
+                assert payout not in value and miner.name not in value, value
+
+        for path in ("/api/workers", "/api/workers?all=1", "/api/shares", "/api/blocks", "/api/info", "/api/pool",
+                     "/api/client/" + payout, "/api/client/" + payout + "/" + miner.name):
+            assert_public_identity(public(path))
+        for path in ("/api/workers", "/api/shares", "/api/blocks"):
+            rows = public(path)
+            matching = [row for row in rows if row["extranonce1"] == miner.ex1.hex()]
+            assert matching and all(row["userAgent"] == "IndependentPython/1.0" for row in matching), rows
+        checked("public_miner_identity_is_ua_and_en1_without_btc_address_or_session")
 
         duplicate = miner.request("mining.submit", fields)
         assert duplicate["error"][0] == 22, duplicate
@@ -566,6 +595,12 @@ def run(args):
         assert restored["totals"]["blocks_found"] == saved["totals"]["blocks_found"]
         assert restored["connections"] == 0 and public("/api/info/chart")
         assert public("/api/workers?all=1") and all(not w["active"] for w in public("/api/workers?all=1"))
+        assert_public_identity(public("/api/info"))
+        recovered_blocks = public("/api/blocks")
+        assert_public_identity(recovered_blocks)
+        recovered = next(row for row in recovered_blocks if row["hash"] == pending_hash)
+        assert recovered["userAgent"] == "IndependentPython/1.0" and recovered["extranonce1"] == miner.ex1.hex()
+        checked("recovered_block_retains_ua_and_en1_without_btc_address")
         try:
             manage("peers")
             raise AssertionError("Session survived restart")

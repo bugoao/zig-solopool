@@ -18,7 +18,7 @@ from zmq_harness import Publisher
 
 
 def run(args):
-    suite = "shutdown" if args.shutdown_only else "zmtp" if args.zmtp_only else "extended"
+    suite = "extranonce" if args.extranonce_only else "shutdown" if args.shutdown_only else "zmtp" if args.zmtp_only else "extended"
     directory = ROOT / "artifacts" / (suite + "-" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))
     directory.mkdir(parents=True)
     evidence = {"status": "running", "suite": suite, "tests": [], "extranonce_cases": [], "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
@@ -40,7 +40,7 @@ def run(args):
         def extranonce_case(pair):
             ex1, ex2 = pair
             config = core.config()
-            config["stratum"].update(extranonce1_size=ex1, extranonce2_size=ex2, max_connections=8)
+            config["stratum"].update(extranonce1_size=ex1, extranonce2_size=ex2)
             pool = Pool(args.pool, directory / f"extranonce-{ex1}-{ex2}", config, duration=4)
             miners = []
             try:
@@ -80,6 +80,10 @@ def run(args):
         if pairs:
             checked("all_64_extranonce_pairs_with_rolling_and_legacy_miner", {"pairs": len(outcomes), "miners": len(outcomes) * 2, "core_longpolls_drained_after_each_cohort": True})
 
+        if args.extranonce_only:
+            evidence["status"] = "passed"
+            return True
+
         if not args.shutdown_only:
             publisher = Publisher()
             config = core.config()
@@ -118,7 +122,7 @@ def run(args):
                 assert miner.request("mining.submit", fields)["result"] is True
                 until(lambda: core.rpc("getbestblockhash") == block_hash, description="pre-shutdown Core acceptance")
                 until(lambda: pool.get("/api/stats")["totals"]["blocks_accepted"] == 1, description="pre-shutdown accepted statistics")
-                until(lambda: "zmq_ready" in (pool.directory / "pool.log").read_text(), description="shutdown ZMQ connection")
+                until(lambda: "ZMQ connected" in (pool.directory / "pool.log").read_text(), description="shutdown ZMQ connection")
                 assert not (pool.directory / "data/stats.json").exists()
                 stop_started = time.monotonic()
                 pool.stop()
@@ -190,6 +194,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcoind", type=Path, default=Path(r"C:\Program Files\Bitcoin\daemon\bitcoind.exe"))
     parser.add_argument("--pool", type=Path, default=ROOT / "zig-out/release-fast/bin/zig-solopool.exe")
-    parser.add_argument("--shutdown-only", action="store_true", help="Run only the OS stop/final-save/in-flight recovery scenarios")
-    parser.add_argument("--zmtp-only", action="store_true", help="Run only the ZMTP fault and recovery scenarios")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--shutdown-only", action="store_true", help="Run only the OS stop/final-save/in-flight recovery scenarios")
+    selection.add_argument("--zmtp-only", action="store_true", help="Run only the ZMTP fault and recovery scenarios")
+    selection.add_argument("--extranonce-only", action="store_true", help="Run only all 64 extranonce-size pairs")
     raise SystemExit(0 if run(parser.parse_args()) else 1)

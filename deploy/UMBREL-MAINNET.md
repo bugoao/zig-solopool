@@ -1,72 +1,74 @@
 # Umbrel 主网部署
 
-此部署使用已经发布到 GHCR 的 Linux x86_64 镜像。先在 `docker-compose.umbrel.yml` 中替换镜像 owner、repository 和 release SHA，再在 `config.umbrel.json` 中填写 RPC 密码、主网收款地址和管理 UUID。不要把真实配置提交到仓库。
+此部署将矿池容器接入 Bitcoin 应用所在的 Docker 网络，使用独立数据卷保存统计、节点状态和区块候选。镜像由本仓库的 GHCR 工作流发布，选择已完成构建对应的镜像标签或 digest。
 
-## 部署前检查
+## 准备本地部署目录
 
-确认 Bitcoin Core 与矿池容器加入同一个 `umbrel_main_network`。先查看实际容器名称：
+在仓库根目录执行，将模板复制到 Git 忽略的部署目录中：
+
+```sh
+mkdir -p deploy/local/umbrel
+cp docker-compose.umbrel.yml deploy/local/umbrel/compose.yaml
+cp config.umbrel.json deploy/local/umbrel/config.umbrel.json
+cd deploy/local/umbrel
+```
+
+后续命令在这个目录执行。编辑本地 `compose.yaml`，将 `image` 替换为实际发布的镜像，例如：
+
+```yaml
+image: ghcr.io/bugoao/zig-solopool@sha256:REPLACE_WITH_PUBLISHED_IMAGE_DIGEST
+```
+
+也可使用工作流生成的实际 `sha-*` 标签。镜像 digest 与 Git 提交 SHA 不同，应从发布的镜像信息中取得。
+
+编辑本地 `config.umbrel.json`，填写 RPC 认证、主网固定收款地址和管理 UUID。使用 HTTPS 反代时同时设置 `api.public_origin`，见[反代配置](REVERSE-PROXY.md)。仓库中的同名文件只作为公开模板，不填写真实凭据。
+
+## Bitcoin 容器网络
+
+确认 Bitcoin Core 与矿池加入同一网络。示例使用 `umbrel_main_network`；如果部署中的网络名称不同，同步调整 `compose.yaml` 的网络配置。
 
 ```sh
 docker network inspect umbrel_main_network \
   --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'
 ```
 
-配置中的 RPC、P2P 和 ZMQ 地址必须使用 Bitcoin 容器在该网络中的 DNS 名称。Bitcoin Core 需要允许来自该网络的 RPC，并让 `hashblock` ZMQ 发布地址可被矿池容器访问；仅监听 Bitcoin 容器自身的 `127.0.0.1` 不够。
+将 RPC、P2P 和可选 ZMQ 的主机部分设为实际 Bitcoin 容器 DNS 名称。配置示例使用 `bitcoin_bitcoind_1`，带下划线的 Docker 名称可以直接使用。端口必须与 Core 的实际监听一致。
 
-填写配置后先执行检查：
+Core 需要完成主网同步，允许来自共享网络的 RPC 请求。P2P 和 ZMQ 如需跨容器使用，也必须监听可达地址；Bitcoin 容器自己的 `127.0.0.1` 对其他容器不可达。
+
+## 检查与启动
 
 ```sh
-docker compose -f docker-compose.umbrel.yml run --rm zig-solopool \
+docker compose -f compose.yaml config --quiet
+docker compose -f compose.yaml pull
+docker compose -f compose.yaml run --rm zig-solopool \
   --config /etc/zig-solopool/config.json --check-config
+docker compose -f compose.yaml up -d
+docker compose -f compose.yaml ps
+docker compose -f compose.yaml logs --tail=100 -f zig-solopool
 ```
 
-检查通过后启动：
-
-```sh
-docker compose -f docker-compose.umbrel.yml pull
-docker compose -f docker-compose.umbrel.yml up -d
-docker compose -f docker-compose.umbrel.yml ps
-```
-
-## 启动时出现 InvalidHostName
-
-旧镜像使用 Zig 的 RFC 1123 主机名校验，会拒绝 `bitcoin_bitcoind_1` 等带下划线的 Docker 容器名。首次 RPC 请求失败后程序退出，`restart: unless-stopped` 会反复启动容器。修复后的程序允许 HTTP RPC、P2P 和 ZMQ 使用这些名称，并保留 DNS 标签长度及其他字符检查。
-
-暂时无法更新镜像时，用上面的 `docker network inspect` 命令查出 Bitcoin 容器在 `umbrel_main_network` 中的 IPv4 地址，将 `config.umbrel.json` 中这三个地址的主机部分全部替换为该 IP：
-
-```json
-{
-  "bitcoind": {
-    "rpc_url": "http://BITCOIN_CONTAINER_IP:8332",
-    "p2p_fast_peer": "BITCOIN_CONTAINER_IP:8333",
-    "zmq_block_urls": ["tcp://BITCOIN_CONTAINER_IP:28332"]
-  }
-}
-```
-
-这只是合并到原配置的片段，保留原有认证等字段；端口使用 Core 实际监听的值。`BITCOIN_CONTAINER_IP` 必须替换为真实 IP。仅修改 RPC 地址仍会在 P2P 或 ZMQ 初始化时失败。保存后重建矿池容器，使配置挂载重新生效：
-
-```sh
-docker compose -f docker-compose.umbrel.yml up -d --force-recreate zig-solopool
-docker compose -f docker-compose.umbrel.yml logs --tail=100 -f zig-solopool
-```
-
-容器 IP 可能在 Bitcoin 容器重建后变化；长期部署应更新到包含修复的镜像，或为 Bitcoin 容器配置不含下划线的稳定网络别名。`--check-config` 只检查配置内容，不会连接 Core，不能替代启动和 `/readyz` 验收。
-
-## 上线验收
-
-确认两个端口可用，并确认 Core 已同步且矿池 ready：
+`--check-config` 不连接 Core。启动后检查就绪与矿机接入：
 
 ```sh
 curl -fsS http://127.0.0.1:7152/healthz
 curl -fsS http://127.0.0.1:7152/readyz
-docker compose -f docker-compose.umbrel.yml logs --tail=200 zig-solopool
 ```
 
-先用一台矿机连接 `Umbrel 主机:3333`，确认收到作业和 share 被接受，再扩大矿机数量。观察 `/api/stats`、`/api/workers`、Core 日志和 `data/stats.json`。测试停止和重新启动后，应确认统计、peer 状态以及 pending/failed 区块目录仍然存在且只计数一次。
+先用一台矿机连接 Umbrel 主机的 Stratum 端口，确认作业、worker 与 share 统计，再扩大接入。示例发布 `3333` 和 `7152`；按实际 LAN 与管理访问范围限制端口。矿机只需要 Stratum，Core RPC 和 ZMQ 不作为公网服务发布。
 
-`7152` 同时提供 dashboard、公开查询和节点管理入口。生产环境应使用 Umbrel 防火墙或反向代理限制它的访问范围；矿机只需要访问 `3333`，不要把 RPC `8332` 或 ZMQ `28332` 发布给外部网络。
+## 更新、备份与恢复
 
-## 回滚与数据
+正常停止后备份本地配置及整个 `zig-solopool-data` 卷。升级时替换为已发布的新镜像标签或 digest，再拉取并重建容器：
 
-升级时只替换镜像 SHA，保留 `zig-solopool-data` 卷。回滚时恢复上一个已验证的 SHA 后执行 `docker compose ... up -d`。不要使用 `down -v`，它会删除持久化统计、peer 状态和待提交区块。
+```sh
+docker compose -f compose.yaml pull
+docker compose -f compose.yaml up -d
+docker compose -f compose.yaml logs --tail=100 zig-solopool
+```
+
+回滚时恢复先前的镜像引用，并核对配置兼容性。保留命名卷；日常停止使用 `docker compose -f compose.yaml stop`，不使用 `down -v`。
+
+重新启动后确认统计、peer 状态及 pending/failed 区块记录仍然存在。服务以 UID/GID 10001 运行，配置文件必须可读，数据卷必须可写。
+
+连接、DNS 和权限问题见[部署与运维](README.md)，登录来源问题见[HTTPS 与反向代理](REVERSE-PROXY.md)。

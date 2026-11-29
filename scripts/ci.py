@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "extended-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "browser-")
+REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "proxy-auth-", "extended-", "extranonce-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "stratum-io-", "logging-", "state-compat-", "docker-runtime-", "browser-")
 
 
 def digest(path):
@@ -119,10 +119,17 @@ def main(args):
         run([zig, "build", "-Doptimize=fast", "-p", "zig-out/release-fast"], "fast-build")
         run([zig, "build", "-Dtarget=x86_64-linux-musl", "-Doptimize=fast", "-p", "zig-out/linux"], "linux-cross-build")
     elif args.stage == "protocol":
-        for script in ("config_conversion", "rpc_readiness", "regtest", "p2p_matrix", "mask_matrix", "extended"):
+        for script in ("config_conversion", "proxy_auth", "log_output", "state_compat", "rpc_readiness", "stratum_io", "regtest", "p2p_matrix", "mask_matrix", "extended"):
             command = [sys.executable, ROOT / "tests" / (script + ".py"), "--pool", binary]
             if script != "config_conversion": command += ["--bitcoind", bitcoin]
             run(command, script)
+    elif args.stage == "container":
+        if not sys.platform.startswith("linux"):
+            raise RuntimeError("Container runtime validation requires Linux")
+        run(["docker", "compose", "-f", "deploy/compose.yaml", "config", "--quiet"], "container-config")
+        run(["docker", "build", "-f", "deploy/Dockerfile", "-t", "zig-solopool:ci", "."], "container-build")
+        run(["docker", "run", "--rm", "zig-solopool:ci", "--version"], "container-version")
+        run([sys.executable, ROOT / "tests/docker_runtime.py", "--pool", ROOT / "zig-out/linux/bin/zig-solopool", "--bitcoind", bitcoin], "container-runtime")
     elif args.stage == "fanout":
         full = args.full or os.environ.get("FULL_STRESS", "").lower() == "true"
         run([sys.executable, ROOT / "tests/fanout.py", "--pool", binary, "--bitcoind", bitcoin,
@@ -131,7 +138,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=["install", "build", "protocol", "fanout", "collect"], required=True)
+    parser.add_argument("--stage", choices=["install", "build", "protocol", "container", "fanout", "collect"], required=True)
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--output", type=Path)
     main(parser.parse_args())

@@ -44,12 +44,9 @@ jobs:
         run: python scripts/ci.py --stage protocol
       - name: Slow-reader fanout and recovery
         run: python scripts/ci.py --stage fanout
-      - name: Linux container executable smoke test
+      - name: Linux container mining, SIGTERM and state recovery
         if: runner.os == 'Linux'
-        run: |
-          docker compose -f deploy/compose.yaml config --quiet
-          docker build -f deploy/Dockerfile -t zig-solopool:ci .
-          docker run --rm zig-solopool:ci --version
+        run: python scripts/ci.py --stage container
       - name: Collect receipts and logs without configuration or wallet files
         if: always()
         run: python scripts/ci.py --stage collect

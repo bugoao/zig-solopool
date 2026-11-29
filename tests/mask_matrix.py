@@ -47,7 +47,7 @@ def run(args):
         proxy.template_transform = transform
         config = core.config()
         config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", zmq_block_urls=[publisher.url])
-        config["stratum"].update(idle_timeout_secs=0, send_queue_capacity=1024, max_connections=64)
+        config["stratum"].update(idle_timeout_secs=0, send_queue_capacity=1024)
         config["difficulty"]["retarget_share_burst"] = 65535
         config["runtime"] = {"keep_old_jobs": 32, "max_retired_jobs": 32}
         pool = Pool(args.pool, evidence.directory / "pool", config, duration=900, console_control=True)

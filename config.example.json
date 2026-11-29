@@ -22,7 +22,6 @@
     "listen_port": 3333,
     "extranonce1_size": 4,
     "extranonce2_size": 8,
-    "max_connections": 256,
     "max_message_bytes": 65536,
     "send_queue_capacity": 64,
     "write_timeout_secs": 5,
@@ -44,6 +43,7 @@
     "max_step_down": 0.5
   },
   "api": {
+    "public_origin": null,
     "listen_addr": "127.0.0.1",
     "listen_port": 7152,
     "p2p_fast_peer_uuid": null

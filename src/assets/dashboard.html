@@ -646,6 +646,10 @@
         text("chartstart", time(first));
         text("chartend", time(last));
       }
+      function minerIdentity(row) {
+        const agent = row.userAgent || "Unknown";
+        return row.extranonce1 ? agent + " · en1=" + row.extranonce1 : agent;
+      }
       function render() {
         const q = $("search").value.toLowerCase(),
           data = state[tab].filter((x) =>
@@ -694,7 +698,7 @@
             cells =
               tab === "workers"
                 ? [
-                    r.name + " / " + r.userAgent,
+                    minerIdentity(r),
                     rate(r.hashRate),
                     diff(r.difficulty),
                     number(r.accepted) + " / " + number(r.rejected),
@@ -703,7 +707,7 @@
                   ]
                 : tab === "shares"
                   ? [
-                      r.worker,
+                      minerIdentity(r),
                       short(r.hash),
                       diff(r.difficulty),
                       diff(r.assignedDifficulty),
@@ -713,7 +717,7 @@
                   : [
                       number(r.height),
                       short(r.hash),
-                      r.worker,
+                      minerIdentity(r),
                       r.accepted ? "已接收" : r.result,
                       time(r.timestampMs),
                     ];

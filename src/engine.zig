@@ -25,7 +25,8 @@ pub const Engine = struct {
     notify: ?*const fn (*anyopaque, *Job, bool) void = null,
     refresh_requested: std.atomic.Value(bool) = .init(false),
     assignment_refresh_requested: std.atomic.Value(bool) = .init(false),
-    zmq_requested: std.atomic.Value(bool) = .init(false),
+    // Coalesce notifications while preserving the topic that triggered refresh.
+    zmq_requested: std.atomic.Value(u8) = .init(0),
     zmq_notifications: std.atomic.Value(u64) = .init(0),
     activity: @import("activity.zig").Feed = .{},
     longpoll: ?std.Thread = null,
@@ -119,7 +120,8 @@ pub const Engine = struct {
                 return false;
             }
         }
-        const clean = resume_work or (if (e.current) |old| !std.mem.eql(u8, &old.prev, &j.prev) or !j.submit_old else true);
+        const new_block = if (e.current) |old| !std.mem.eql(u8, &old.prev, &j.prev) else true;
+        const clean = resume_work or new_block or !j.submit_old;
         j.clean = clean;
         e.entries.ensureUnusedCapacity(1) catch |err| {
             e.mutex.unlock();
@@ -141,7 +143,20 @@ pub const Engine = struct {
         const context = e.notify_context;
         e.mutex.unlock();
         if (hook) |f| f(context.?, j, clean);
-        rt.log("job_published", .{ .id = j.id, .height = j.height, .source = j.source, .transactions = j.txs.txids.len, .clean = clean, .peer = j.peer });
+        var displayed = j.prev;
+        std.mem.reverse(u8, &displayed);
+        const fields = .{
+            .source = j.source,
+            .job_id = j.id_text,
+            .height = j.height,
+            .txs = j.txs.txids.len,
+            .reward = rt.fmt("{d} sat", .{j.value}),
+            .nbits = rt.fmt("{x:0>8}", .{j.bits}),
+            .clean_jobs = clean,
+            .peer = if (j.peer.len > 0) j.peer else @as(?[]const u8, null),
+            .hash = if (j.fast) rt.fmt("{x}", .{&displayed}) else null,
+        };
+        if (reissue) rt.debugLog("job reassigned", fields) else if (new_block) rt.log("new block", fields) else rt.log("template update", fields);
         return true;
     }
     pub fn refresh(e: *Engine, source: []const u8) !void {
@@ -185,7 +200,7 @@ pub const Engine = struct {
             // Only a request started after the latest failure may restore
             // readiness or restart the grace period for existing assignments.
             e.refresh_requested.store(true, .release);
-            rt.log("template_response_superseded", .{ .source = source, .request_failure_epoch = failure_epoch, .failure_epoch = current_failure_epoch });
+            rt.debugLog("template_response_superseded", .{ .source = source, .request_failure_epoch = failure_epoch, .failure_epoch = current_failure_epoch });
             return;
         }
         const resume_work = e.current != null and !e.availableLocked();
@@ -210,7 +225,7 @@ pub const Engine = struct {
         const permanent = !(err == error.RpcTimeout or err == error.RpcHttpError or err == error.RpcRejected or err == error.ConnectionRefused or err == error.ConnectionResetByPeer or err == error.ConnectionTimedOut or err == error.HttpConnectionClosing or err == error.ReadFailed or err == error.UnexpectedEndOfStream);
         if (permanent) e.failure_since = rt.mono() - e.config.bitcoind.failure_grace_ms;
         e.mutex.unlock();
-        rt.log("template_refresh_failed", .{ .reason = @errorName(err) });
+        rt.warn("template refresh failed", .{ .reason = @errorName(err) });
     }
     pub fn start(e: *Engine) !void {
         try e.refresh("startup");
@@ -238,11 +253,11 @@ pub const Engine = struct {
             e.mutex.unlock();
             const requested = e.refresh_requested.swap(false, .acq_rel);
             const assignments = e.assignment_refresh_requested.swap(false, .acq_rel);
-            const zmq = e.zmq_requested.swap(false, .acq_rel);
+            const zmq = e.zmq_requested.swap(0, .acq_rel);
             if (fast_expired) e.fallback() catch |err| e.failed(err);
             const retry_due = if (retry_at) |due| rt.mono() >= due else false;
-            if (requested or zmq or fast_expired or retry_due) {
-                e.refresh(if (zmq) "zmq" else if (fast_expired) "fast_timeout" else if (retry_due) "rpc_retry" else "event") catch |err| {
+            if (requested or zmq != 0 or fast_expired or retry_due) {
+                e.refresh(if (zmq & 1 != 0) "zmq_hashblock" else if (zmq & 2 != 0) "zmq_rawblock" else if (fast_expired) "fast_timeout" else if (retry_due) "rpc_retry" else "event") catch |err| {
                     e.failed(err);
                     retry_at = rt.mono() + retry_delay;
                     retry_delay = @min(retry_delay * 2, 5000);
@@ -252,7 +267,7 @@ pub const Engine = struct {
                 retry_at = null;
                 retry_delay = 250;
             }
-            if (assignments) e.reissueAssignments() catch |err| rt.log("assignment_reissue_failed", .{ .reason = @errorName(err) });
+            if (assignments) e.reissueAssignments() catch |err| rt.warn("assignment reissue failed", .{ .reason = @errorName(err) });
             rt.sleep(50);
         }
     }
@@ -276,6 +291,7 @@ pub const Engine = struct {
         defer verified.release();
         const replacement = try verified.reissue(e.nextId());
         errdefer replacement.release();
+        replacement.source = "fast_timeout";
         if (!try e.publish(replacement, true, false, false)) replacement.release();
     }
     fn reissueAssignments(e: *Engine) !void {

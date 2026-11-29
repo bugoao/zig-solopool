@@ -5,6 +5,15 @@ const Network = @import("address.zig").Network;
 const Engine = @import("engine.zig").Engine;
 const Label = @import("metrics.zig").Label;
 
+fn peerStartHeight(payload: []const u8) ?i32 {
+    var cursor: btc.Cursor = .{ .bytes = payload, .pos = 80 };
+    const agent_len = cursor.compact() catch return null;
+    if (agent_len > payload.len) return null;
+    _ = cursor.take(@intCast(agent_len)) catch return null;
+    const height = cursor.take(4) catch return null;
+    return std.mem.readInt(i32, height[0..4], .little);
+}
+
 pub const Endpoint = struct {
     host: []const u8,
     port: u16,
@@ -253,9 +262,10 @@ pub const Peer = struct {
     fn run(p: *Peer) void {
         while (!p.stopped.load(.acquire) and !rt.stopping.load(.acquire)) {
             p.stateChange("connecting", "");
+            rt.log("p2p fast peer connecting", .{ .peer = p.endpoint.text });
             p.session(false, null) catch |err| {
                 p.stateChange("failed", @errorName(err));
-                if (rt.debug) rt.log("p2p_session_failed", .{ .peer = p.endpoint.text, .reason = @errorName(err) });
+                rt.debugLog("p2p session failed", .{ .peer = p.endpoint.text, .reason = @errorName(err) });
             };
             for (0..30) |_| {
                 if (p.stopped.load(.acquire) or rt.stopping.load(.acquire)) break;
@@ -335,6 +345,7 @@ pub const Peer = struct {
         defer buffer.deinit();
         var scratch: [32768]u8 = undefined;
         var got_version = false;
+        var start_height: ?i32 = null;
         var ready = false;
         var last_request: i64 = 0;
         var headers_pending = false;
@@ -365,6 +376,7 @@ pub const Peer = struct {
                 if (std.mem.eql(u8, cmd, "version")) {
                     if (got_version or payload.len < 85 or std.mem.readInt(i32, payload[0..4], .little) < 70015) return error.InvalidPeerVersion;
                     got_version = true;
+                    start_height = peerStartHeight(payload);
                     try p.send(stream, "wtxidrelay", "");
                     try p.send(stream, "sendaddrv2", "");
                     try p.send(stream, "verack", "");
@@ -382,6 +394,7 @@ pub const Peer = struct {
                         try p.send(stream, "sendcmpct", &compact);
                         try p.requestHeaders(stream);
                         last_request = rt.mono();
+                        rt.log("p2p fast peer ready", .{ .peer = p.endpoint.text, .start_height = start_height });
                     }
                 } else if (std.mem.eql(u8, cmd, "ping")) {
                     if (payload.len != 8) return error.InvalidPing;

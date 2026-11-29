@@ -4,7 +4,8 @@ pub const List = std.array_list.Managed;
 pub var io: std.Io = undefined;
 pub var alloc: Allocator = std.heap.smp_allocator;
 pub var stopping: std.atomic.Value(bool) = .init(false);
-pub var debug: bool = false;
+pub const LogLevel = enum { debug, info, warn, err };
+pub var log_level: LogLevel = .info;
 pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
     pub fn lock(m: *Mutex) void {
@@ -72,14 +73,84 @@ pub fn atomicFile(path: []const u8, bytes: []const u8) !void {
     try std.Io.Dir.rename(.cwd(), tmp, .cwd(), path, io);
 }
 var log_mutex: Mutex = .{};
+pub fn setLogLevel(value: []const u8) void {
+    log_level = if (std.ascii.eqlIgnoreCase(value, "debug")) .debug else if (std.ascii.eqlIgnoreCase(value, "warn")) .warn else if (std.ascii.eqlIgnoreCase(value, "error")) .err else .info;
+}
 pub fn log(comptime event: []const u8, value: anytype) void {
-    const payload = json(alloc, value) catch return;
-    defer alloc.free(payload);
-    const line = std.fmt.allocPrint(alloc, "{d} {s} {s}\n", .{ now(), event, payload }) catch return;
-    defer alloc.free(line);
+    writeLog(.info, event, value);
+}
+pub fn warn(comptime event: []const u8, value: anytype) void {
+    writeLog(.warn, event, value);
+}
+pub fn errorLog(comptime event: []const u8, value: anytype) void {
+    writeLog(.err, event, value);
+}
+pub fn debugLog(comptime event: []const u8, value: anytype) void {
+    writeLog(.debug, event, value);
+}
+/// Format numeric values, units and addresses without allocating field strings.
+pub fn fmt(comptime pattern: []const u8, args: anytype) Formatted(pattern, @TypeOf(args)) {
+    return .{ .args = args };
+}
+fn Formatted(comptime pattern: []const u8, comptime T: type) type {
+    return struct {
+        args: T,
+        pub fn format(value: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.print(pattern, value.args);
+        }
+    };
+}
+fn writeLog(comptime level: LogLevel, comptime event: []const u8, value: anytype) void {
+    if (@backingInt(level) < @backingInt(log_level)) return;
+    var output = std.Io.Writer.Allocating.init(alloc);
+    defer output.deinit();
     log_mutex.lock();
     defer log_mutex.unlock();
-    std.Io.File.stderr().writeStreamingAll(io, line) catch {};
+    const ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+    const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divFloor(@max(0, ns), 1_000_000_000)) };
+    const year = seconds.getEpochDay().calculateYearDay();
+    const date = year.calculateMonthDay();
+    const time = seconds.getDaySeconds();
+    const micros: u32 = @intCast(@divFloor(@mod(ns, 1_000_000_000), 1000));
+    const label = switch (level) {
+        .debug => "DEBUG",
+        .info => " INFO",
+        .warn => " WARN",
+        .err => "ERROR",
+    };
+    output.writer.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>6}Z {s} {s}", .{
+        year.year,              date.month.numeric(),      @as(u8, date.day_index) + 1,
+        time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(),
+        micros,                 label,                     event,
+    }) catch return;
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field_name| {
+        const item = @field(value, field_name);
+        if (@typeInfo(@TypeOf(item)) == .optional) {
+            if (item) |present| logField(&output.writer, field_name, present) catch return;
+        } else logField(&output.writer, field_name, item) catch return;
+    }
+    output.writer.writeByte('\n') catch return;
+    std.Io.File.stderr().writeStreamingAll(io, output.written()) catch {};
+}
+fn logField(writer: *std.Io.Writer, key: []const u8, value: anytype) !void {
+    try writer.print(" {s}=", .{key});
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .pointer, .array => try logString(writer, value),
+        .int, .comptime_int, .float, .comptime_float => try writer.print("{d}", .{value}),
+        .bool => try writer.writeAll(if (value) "true" else "false"),
+        .@"struct", .@"union" => {
+            if (@hasDecl(T, "format")) try writer.print("{f}", .{value}) else try std.json.Stringify.value(value, .{}, writer);
+        },
+        else => try std.json.Stringify.value(value, .{}, writer),
+    }
+}
+fn logString(writer: *std.Io.Writer, value: []const u8) !void {
+    var quote = value.len == 0;
+    for (value) |ch| {
+        if (ch <= ' ' or ch == 127 or ch == '"' or ch == '\\' or ch == '=') quote = true;
+    }
+    if (quote) try std.json.Stringify.value(value, .{}, writer) else try writer.writeAll(value);
 }
 
 pub const Stream = std.Io.net.Stream;

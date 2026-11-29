@@ -1,0 +1,86 @@
+"""Recover version-1 snapshots and pending blocks containing private worker labels."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from integration import Core, Pool
+from matrix_support import Evidence
+from protocol_harness import RpcProxy
+from regtest import ROOT, until
+
+
+def run(args):
+    evidence = Evidence("state-compat", args.pool)
+    core = proxy = pool = miner = None
+    try:
+        core = Core(evidence.directory, args.bitcoind)
+        proxy = RpcProxy(core.rpc)
+        proxy.reject_submissions.set()
+        config = core.config()
+        config["bitcoind"]["rpc_url"] = f"http://127.0.0.1:{proxy.port}"
+        config["runtime"] = {"stats_interval_secs": 86400}
+        directory = evidence.directory / "pool"
+        pool = Pool(args.pool, directory, config, duration=60, console_control=True)
+        private_name = core.payout + ".legacy-worker"
+        miner, job = pool.miner(private_name)
+        fields, found_hash, _, _ = miner.solve(job)
+        assert miner.request("mining.submit", fields)["result"] is True
+        pending = directory / "data/pending-blocks" / (found_hash + ".json")
+        until(lambda: pending.exists(), description="candidate persisted during submission outage")
+        miner.close(); miner = None
+        pool.stop()
+        pool.close(); pool = None
+
+        path = directory / "data/stats.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["version"] == 1 and saved["totals"]["blocks_accepted"] == 0
+        label = private_name.encode()
+        for block in saved["blocks"]:
+            block.pop("identity", None)
+            block["worker"] = {"data": list(label) + [0] * (256 - len(label)), "len": len(label)}
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        candidate = json.loads(pending.read_text(encoding="utf-8"))
+        candidate.pop("identity", None)
+        candidate["worker"] = private_name
+        pending.write_text(json.dumps(candidate), encoding="utf-8")
+        evidence.check("legacy_version_1_worker_label_formats_prepared_from_a_valid_candidate")
+
+        proxy.reject_submissions.clear()
+        pool = Pool(args.pool, directory, config, duration=60, console_control=True)
+        until(lambda: pool.get("/api/stats")["totals"]["blocks_accepted"] == 1,
+              description="legacy pending candidate accepted after restart")
+        assert core.rpc("getbestblockhash") == found_hash
+        assert not list((directory / "data/pending-blocks").glob("*.json*"))
+        assert pool.get("/api/stats")["totals"]["blocks_found"] == 1
+        evidence.check("legacy_pending_block_is_recovered_accepted_once_and_removed")
+        for endpoint in ("/api/workers?all=1", "/api/shares", "/api/blocks", "/api/info", "/api/pool"):
+            payload = pool.get(endpoint)
+            assert private_name not in json.dumps(payload) and core.payout not in json.dumps(payload)
+        block = next(row for row in pool.get("/api/blocks") if row["hash"] == found_hash)
+        assert block["userAgent"] == "" and block["extranonce1"] == ""
+        assert all(not row["active"] for row in pool.get("/api/workers?all=1"))
+        evidence.check("legacy_statistics_remain_private_without_username_identity_fallback")
+        pool.stop()
+        return evidence.finish()
+    except BaseException as error:
+        return evidence.finish(error)
+    finally:
+        if miner:
+            miner.close()
+        if pool:
+            pool.close()
+        if proxy:
+            proxy.close()
+        if core:
+            core.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pool", type=Path, default=ROOT / "zig-out/release-fast/bin/zig-solopool.exe")
+    parser.add_argument("--bitcoind", type=Path, required=True)
+    options = parser.parse_args()
+    options.pool, options.bitcoind = options.pool.resolve(), options.bitcoind.resolve()
+    raise SystemExit(0 if run(options) else 1)

@@ -9,11 +9,14 @@ const Label = @import("metrics.zig").Label;
 const Submitter = @import("submit.zig").Submitter;
 const VarDiff = @import("vardiff.zig").State;
 const rolling = @import("version_rolling.zig");
+const net = @import("socket_poller.zig");
 
 const Assignment = struct { job: *Job, diff: f64, target: u256, mask: u32, expires: i64 = std.math.maxInt(i64) };
 const JobFrame = struct { job: *Job, clean: bool, enqueued: i64 };
 const Frame = union(enum) { text: []u8, job: JobFrame };
 const Seen = struct { prev: btc.Hash };
+const SentJob = struct { id: u64, clean: bool, mask_changed: bool, difficulty_changed: bool, diff: f64 };
+const Output = struct { bytes: []u8, offset: usize = 0, deadline: i64, job: ?SentJob = null };
 
 pub const Server = struct {
     config: *const Config,
@@ -24,7 +27,10 @@ pub const Server = struct {
     clients: std.AutoHashMap(u64, *Client),
     listener: ?std.Io.net.Server = null,
     thread: ?std.Thread = null,
+    io_thread: ?std.Thread = null,
+    poller: ?net.Poller = null,
     next_extranonce: u64 = 0,
+    subscriptions: usize = 0,
     listening: std.atomic.Value(bool) = .init(false),
 
     pub fn init(c: *const Config, e: *Engine, m: *Metrics, s: *Submitter) Server {
@@ -33,11 +39,40 @@ pub const Server = struct {
     pub fn start(s: *Server) !void {
         const address = try std.Io.net.IpAddress.parse(s.config.stratum.listen_addr, s.config.stratum.listen_port);
         s.listener = try address.listen(rt.io, .{ .reuse_address = true });
+        errdefer {
+            s.listener.?.deinit(rt.io);
+            s.listener = null;
+        }
+        s.poller = try net.Poller.init();
+        errdefer {
+            s.poller.?.deinit();
+            s.poller = null;
+        }
         s.engine.notify_context = s;
         s.engine.notify = broadcast;
         s.listening.store(true, .release);
+        s.io_thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, eventLoop, .{s}) catch |err| {
+            s.listening.store(false, .release);
+            return err;
+        };
+        errdefer {
+            s.listening.store(false, .release);
+            s.poller.?.wake();
+            s.io_thread.?.join();
+            s.io_thread = null;
+        }
         s.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, acceptLoop, .{s});
-        rt.log("stratum_listening", .{ .host = s.config.stratum.listen_addr, .port = s.config.stratum.listen_port });
+        rt.log("Stratum V1 listening", .{
+            .addr = s.listener.?.socket.address,
+            .io_backend = if (@import("builtin").os.tag == .linux) "epoll" else "afd_poll",
+            .io_threads = @as(u8, 2),
+            .idle_timeout_secs = s.config.stratum.idle_timeout_secs,
+            .max_message_bytes = s.config.stratum.max_message_bytes,
+            .send_queue_capacity = s.config.stratum.send_queue_capacity,
+            .write_timeout_secs = s.config.stratum.write_timeout_secs,
+            .clean_broadcast_timeout_ms = s.config.stratum.clean_broadcast_timeout_ms,
+            .late_share_grace_ms = s.config.stratum.late_share_grace_ms,
+        });
     }
     pub fn stop(s: *Server) void {
         s.listening.store(false, .release);
@@ -52,16 +87,10 @@ pub const Server = struct {
             t.join();
             s.thread = null;
         }
-        s.mutex.lock();
-        var it = s.clients.valueIterator();
-        while (it.next()) |c| c.*.stop();
-        s.mutex.unlock();
-        while (true) {
-            s.mutex.lock();
-            const count = s.clients.count();
-            s.mutex.unlock();
-            if (count == 0) break;
-            rt.sleep(10);
+        if (s.poller) |*poller| poller.wake();
+        if (s.io_thread) |thread| {
+            thread.join();
+            s.io_thread = null;
         }
         if (s.listener) |*listener| {
             listener.deinit(rt.io);
@@ -69,14 +98,17 @@ pub const Server = struct {
         }
     }
     pub fn deinit(s: *Server) void {
+        if (s.poller) |*poller| poller.deinit();
         s.clients.deinit();
     }
     fn broadcast(context: *anyopaque, j: *Job, clean: bool) void {
         const s: *Server = @ptrCast(@alignCast(context));
         s.mutex.lock();
         defer s.mutex.unlock();
+        if (!s.listening.load(.acquire)) return;
         var it = s.clients.valueIterator();
         while (it.next()) |c| c.*.queueJob(j, clean);
+        s.poller.?.wake();
     }
     fn acceptLoop(s: *Server) void {
         while (s.listening.load(.acquire) and !rt.stopping.load(.acquire)) {
@@ -91,14 +123,12 @@ pub const Server = struct {
             }
             s.acceptClient(stream) catch |err| {
                 rt.close(stream);
-                rt.log("stratum_connection_failed", .{ .reason = @errorName(err) });
+                rt.warn("Stratum connection failed", .{ .peer = stream.socket.address, .reason = @errorName(err) });
             };
         }
     }
-    fn acceptClient(s: *Server, stream: rt.Stream) !void {
-        s.mutex.lock();
-        defer s.mutex.unlock();
-        if (s.clients.count() >= s.config.stratum.max_connections) return error.ConnectionLimit;
+    // Caller holds the server mutex. Only exhaustion of unique en1 values rejects a lease.
+    fn nextExtranonceLocked(s: *Server) !u64 {
         const size = s.config.stratum.extranonce1_size;
         const mask: u64 = if (size == 8) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(size * 8))) - 1;
         var nonce: u64 = 0;
@@ -120,6 +150,14 @@ pub const Server = struct {
             }
         }
         if (!available) return error.ExtranonceExhausted;
+        return nonce;
+    }
+    fn acceptClient(s: *Server, stream: rt.Stream) !void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        if (!s.listening.load(.acquire)) return error.ServerStopping;
+        try net.nonblocking(stream);
+        const nonce = try s.nextExtranonceLocked();
         var random: [8]u8 = undefined;
         var id: u64 = 0;
         while (id == 0 or s.clients.contains(id)) {
@@ -132,8 +170,85 @@ pub const Server = struct {
         errdefer c.deinit();
         try s.clients.put(id, c);
         errdefer _ = s.clients.remove(id);
-        const thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Client.run, .{c});
-        thread.detach();
+        s.poller.?.wake();
+        rt.log("miner connected", .{ .peer = stream.socket.address, .connections = s.clients.count() });
+    }
+    fn closeClient(s: *Server, c: *Client) void {
+        // Removing under the registry lock waits for any in-flight broadcast.
+        s.mutex.lock();
+        _ = s.clients.remove(c.id);
+        if (c.subscribed) s.subscriptions -= 1;
+        const connections = s.clients.count();
+        s.mutex.unlock();
+        s.poller.?.remove(c.id);
+        c.closed.store(true, .release);
+        const summary = s.stats.disconnect(c.id);
+        rt.close(c.stream);
+        rt.log("miner disconnected", .{ .peer = c.stream.socket.address, .en1 = c.ex1_hex.text(), .ua = c.agent.text(), .authorized = c.authorized, .shares = summary.shares, .best_diff = rt.fmt("{e:.5}", .{summary.best_diff}), .connections = connections });
+        c.deinit();
+        rt.alloc.destroy(c);
+    }
+    fn eventLoop(s: *Server) void {
+        s.runEvents() catch |err| rt.errorLog("Stratum reactor failed", .{ .reason = @errorName(err) });
+        s.listening.store(false, .release);
+        while (true) {
+            s.mutex.lock();
+            var it = s.clients.valueIterator();
+            const client = if (it.next()) |entry| entry.* else null;
+            s.mutex.unlock();
+            s.closeClient(client orelse break);
+        }
+    }
+    fn runEvents(s: *Server) !void {
+        var snapshot = rt.List(*Client).init(rt.alloc);
+        defer snapshot.deinit();
+        var last_maintenance: i64 = 0;
+        while (s.listening.load(.acquire) and !rt.stopping.load(.acquire)) {
+            snapshot.clearRetainingCapacity();
+            {
+                s.mutex.lock();
+                defer s.mutex.unlock();
+                try snapshot.ensureUnusedCapacity(s.clients.count());
+                var it = s.clients.valueIterator();
+                while (it.next()) |entry| snapshot.appendAssumeCapacity(entry.*);
+            }
+            const now = rt.mono();
+            const maintain = now - last_maintenance >= 200;
+            if (maintain) last_maintenance = now;
+            var runnable = false;
+            for (snapshot.items) |c| {
+                if (maintain and !c.closed.load(.acquire)) {
+                    c.maintenance();
+                    if (!c.authorized and s.config.stratum.idle_timeout_secs != 0 and now - c.started > @as(i64, s.config.stratum.idle_timeout_secs) * 1000) c.stop();
+                }
+                if (!c.closed.load(.acquire) and c.runnable) c.consumeInput() catch |err| c.fail(err);
+                if (!c.closed.load(.acquire)) c.flush() catch |err| c.fail(err);
+                if (c.closed.load(.acquire)) {
+                    s.closeClient(c);
+                    continue;
+                }
+                runnable = runnable or c.runnable;
+                c.mutex.lock();
+                const writable = c.output != null or c.queue_len > 0;
+                c.mutex.unlock();
+                try s.poller.?.watch(c.id, c.stream, writable);
+            }
+            const events = try s.poller.?.wait(if (runnable) 0 else 200);
+            for (events) |event| {
+                if (event.key == 0) {
+                    s.poller.?.drainWake();
+                    continue;
+                }
+                s.mutex.lock();
+                const found = s.clients.get(event.key);
+                s.mutex.unlock();
+                const c = found orelse continue;
+                if (c.closed.load(.acquire)) continue;
+                if (event.readable) c.receive() catch |err| c.fail(err);
+                if (!c.closed.load(.acquire) and (event.writable or event.readable)) c.flush() catch |err| c.fail(err);
+                if (event.failed) c.stop();
+            }
+        }
     }
 };
 
@@ -147,7 +262,6 @@ const Client = struct {
     name: Label = .{},
     agent: Label = .{},
     mutex: rt.Mutex = .{},
-    wake: std.Io.Condition = .init,
     closed: std.atomic.Value(bool) = .init(false),
     queue: []Frame,
     queue_head: usize = 0,
@@ -164,10 +278,12 @@ const Client = struct {
     vardiff: VarDiff = .{},
     last_sent: u64 = 0,
     started: i64,
-    writer: ?std.Thread = null,
+    input: rt.List(u8),
+    output: ?Output = null,
+    runnable: bool = false,
 
     fn init(server: *Server, stream: rt.Stream, id: u64, nonce: u64) !Client {
-        var c: Client = .{ .server = server, .stream = stream, .id = id, .nonce = nonce, .queue = try rt.alloc.alloc(Frame, server.config.stratum.send_queue_capacity), .assignments = rt.List(Assignment).init(rt.alloc), .seen = std.AutoHashMap(btc.Hash, Seen).init(rt.alloc), .diff = server.config.difficulty.default, .started = rt.mono() };
+        var c: Client = .{ .server = server, .stream = stream, .id = id, .nonce = nonce, .queue = try rt.alloc.alloc(Frame, server.config.stratum.send_queue_capacity), .input = rt.List(u8).init(rt.alloc), .assignments = rt.List(Assignment).init(rt.alloc), .seen = std.AutoHashMap(btc.Hash, Seen).init(rt.alloc), .diff = server.config.difficulty.default, .started = rt.mono() };
         for (0..server.config.stratum.extranonce1_size) |i| c.ex1[i] = @truncate(nonce >> @as(u6, @intCast(i * 8)));
         const text = try btc.hex(rt.alloc, c.ex1[0..server.config.stratum.extranonce1_size]);
         defer rt.alloc.free(text);
@@ -179,6 +295,8 @@ const Client = struct {
         for (c.assignments.items) |a| a.job.release();
         c.assignments.deinit();
         c.seen.deinit();
+        c.input.deinit();
+        if (c.output) |output| rt.alloc.free(output.bytes);
         for (0..c.queue_len) |i| releaseFrame(c.queue[(c.queue_head + i) % c.queue.len]);
         rt.alloc.free(c.queue);
     }
@@ -189,17 +307,18 @@ const Client = struct {
         }
     }
     fn stop(c: *Client) void {
-        if (!c.closed.swap(true, .acq_rel)) {
-            rt.shutdown(c.stream);
-            c.wake.broadcast(rt.io);
-        }
+        c.closed.store(true, .release);
     }
     fn stopSlow(c: *Client, reason: []const u8) void {
         if (!c.closed.swap(true, .acq_rel)) {
             c.server.stats.slowDisconnect();
-            rt.shutdown(c.stream);
-            c.wake.broadcast(rt.io);
-            rt.log("slow_miner_disconnected", .{ .session = c.id, .reason = reason });
+            rt.warn("slow miner disconnected", .{ .peer = c.stream.socket.address, .reason = reason });
+        }
+    }
+    fn fail(c: *Client, err: anyerror) void {
+        if (err == error.Timeout or err == error.CleanBroadcastTimeout) c.stopSlow(@errorName(err)) else {
+            c.stop();
+            rt.debugLog("miner connection closed", .{ .peer = c.stream.socket.address, .reason = @errorName(err) });
         }
     }
     /// Owns the frame in all cases. Caller holds mutex.
@@ -215,7 +334,6 @@ const Client = struct {
         }
         c.queue[(c.queue_head + c.queue_len) % c.queue.len] = frame;
         c.queue_len += 1;
-        c.wake.signal(rt.io);
     }
     fn queueJob(c: *Client, j: *Job, clean: bool) void {
         c.mutex.lock();
@@ -238,54 +356,39 @@ const Client = struct {
         c.server.stats.reject(c.id, code);
         try c.send(.{ .id = id, .result = false, .@"error" = .{ code, message, @as(?bool, null) } });
     }
-    fn run(c: *Client) void {
-        defer {
-            c.stop();
-            if (c.writer) |t| t.join();
-            c.server.stats.disconnect(c.id);
-            // Keep registration until both threads and socket cleanup finish.
-            const s = c.server;
-            rt.close(c.stream);
-            s.mutex.lock();
-            _ = s.clients.remove(c.id);
-            c.deinit();
-            rt.alloc.destroy(c);
-            s.mutex.unlock();
-        }
-        c.writer = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, writerLoop, .{c}) catch return;
-        c.readLoop() catch |err| {
-            if (rt.debug) rt.log("miner_disconnected", .{ .session = c.id, .reason = @errorName(err) });
-        };
-    }
-    fn readLoop(c: *Client) !void {
-        const buffer = try rt.alloc.alloc(u8, c.server.config.stratum.max_message_bytes + 1);
-        defer rt.alloc.free(buffer);
-        var used: usize = 0;
-        while (!c.closed.load(.acquire) and !rt.stopping.load(.acquire)) {
-            c.maintenance();
-            c.mutex.lock();
-            const authorized = c.authorized;
-            c.mutex.unlock();
-            if (!authorized and c.server.config.stratum.idle_timeout_secs != 0 and rt.mono() - c.started > @as(i64, c.server.config.stratum.idle_timeout_secs) * 1000) return error.HandshakeTimeout;
-            const n = rt.read(c.stream, buffer[used..], 200) catch |err| {
-                if (err == error.Timeout) continue;
+    fn receive(c: *Client) !void {
+        var buffer: [4096]u8 = undefined;
+        const limit = @as(usize, c.server.config.stratum.max_message_bytes) + 1;
+        // Limit work per readiness notification so a flooding miner cannot starve peers.
+        for (0..4) |_| {
+            if (c.input.items.len >= limit) return error.MessageTooLarge;
+            const n = net.read(c.stream, buffer[0..@min(buffer.len, limit - c.input.items.len)]) catch |err| {
+                if (err == error.WouldBlock) return;
                 return err;
             };
-            if (n == 0) return;
-            used += n;
-            var offset: usize = 0;
-            while (std.mem.indexOfScalar(u8, buffer[offset..used], '\n')) |index| {
-                const line = std.mem.trim(u8, buffer[offset..][0..index], "\r ");
-                if (line.len > 0) try c.request(line);
-                offset += index + 1;
-                if (c.closed.load(.acquire)) return;
-            }
-            if (offset > 0) {
-                std.mem.copyForwards(u8, buffer[0 .. used - offset], buffer[offset..used]);
-                used -= offset;
-            }
-            if (used >= c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
+            if (n == 0) return error.EndOfStream;
+            try c.input.appendSlice(buffer[0..n]);
+            try c.consumeInput();
+            if (c.runnable or c.closed.load(.acquire)) return;
         }
+    }
+    fn consumeInput(c: *Client) !void {
+        var offset: usize = 0;
+        var count: usize = 0;
+        while (std.mem.indexOfScalar(u8, c.input.items[offset..], '\n')) |index| {
+            if (index > c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
+            const line = std.mem.trim(u8, c.input.items[offset..][0..index], "\r ");
+            if (line.len > 0) try c.request(line);
+            offset += index + 1;
+            count += 1;
+            if (count == 32 or c.closed.load(.acquire)) break;
+        }
+        if (offset > 0) {
+            std.mem.copyForwards(u8, c.input.items[0 .. c.input.items.len - offset], c.input.items[offset..]);
+            c.input.items.len -= offset;
+        }
+        c.runnable = std.mem.indexOfScalar(u8, c.input.items, '\n') != null;
+        if (!c.runnable and c.input.items.len >= c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
     }
     fn maintenance(c: *Client) void {
         c.mutex.lock();
@@ -320,76 +423,89 @@ const Client = struct {
         }
         for (keys.items) |key| _ = c.seen.remove(key);
     }
-    fn writerLoop(c: *Client) void {
-        while (!c.closed.load(.acquire) and !rt.stopping.load(.acquire)) {
-            c.mutex.lock();
-            while (c.queue_len == 0 and !c.closed.load(.acquire) and !rt.stopping.load(.acquire)) c.wake.waitTimeout(rt.io, &c.mutex.inner, rt.timeout(200)) catch {};
-            if (c.queue_len == 0) {
+    fn flush(c: *Client) !void {
+        var bytes_sent: usize = 0;
+        var frames: usize = 0;
+        while (bytes_sent < 65536 and frames < 32 and !c.closed.load(.acquire)) {
+            if (c.output == null) {
+                c.mutex.lock();
+                if (c.queue_len == 0) {
+                    c.mutex.unlock();
+                    return;
+                }
+                const frame = c.queue[c.queue_head];
+                c.queue_head = (c.queue_head + 1) % c.queue.len;
+                c.queue_len -= 1;
                 c.mutex.unlock();
-                continue;
+                switch (frame) {
+                    .text => |text| c.output = .{ .bytes = text, .deadline = rt.mono() + @as(i64, c.server.config.stratum.write_timeout_secs) * 1000 },
+                    .job => |job| {
+                        defer releaseFrame(frame);
+                        c.output = try c.prepareJob(job);
+                    },
+                }
+                frames += 1;
+                if (c.output == null) continue;
             }
-            const frame = c.queue[c.queue_head];
-            c.queue_head = (c.queue_head + 1) % c.queue.len;
-            c.queue_len -= 1;
-            c.mutex.unlock();
-            defer releaseFrame(frame);
-            switch (frame) {
-                .text => |text| rt.write(c.stream, text, @as(i64, c.server.config.stratum.write_timeout_secs) * 1000) catch |err| {
-                    if (err == error.Timeout) c.stopSlow("WriteTimeout") else c.stop();
-                    return;
-                },
-                .job => |job| c.writeJob(job) catch |err| {
-                    if (err == error.Timeout or err == error.CleanBroadcastTimeout) c.stopSlow(@errorName(err)) else c.stop();
-                    return;
-                },
+            const output = &c.output.?;
+            if (rt.mono() >= output.deadline) return if (output.job != null) error.CleanBroadcastTimeout else error.Timeout;
+            const remaining = output.bytes[output.offset..];
+            const n = net.write(c.stream, remaining[0..@min(remaining.len, 65536 - bytes_sent)]) catch |err| {
+                if (err == error.WouldBlock) return;
+                return err;
+            };
+            if (n == 0) return error.EndOfStream;
+            output.offset += n;
+            bytes_sent += n;
+            if (output.offset == output.bytes.len) {
+                const sent = output.*;
+                c.output = null;
+                rt.alloc.free(sent.bytes);
+                if (sent.job) |job| c.finishJob(job);
             }
         }
     }
-    fn writeJob(c: *Client, frame: JobFrame) !void {
+    fn prepareJob(c: *Client, frame: JobFrame) !?Output {
         const j = frame.job;
-        if (!c.server.engine.live(j.id)) return;
-        c.mutex.lock();
-        if (c.last_sent >= j.id or !c.authorized) {
-            c.mutex.unlock();
-            return;
-        }
-        c.pruneLocked();
-        const max_assignments = @as(usize, c.server.config.runtime.keep_old_jobs) + c.server.config.runtime.max_retired_jobs + 2;
-        if (c.assignments.items.len >= max_assignments) {
-            c.mutex.unlock();
-            return error.AssignmentCapacity;
-        }
-        const diff = c.pending_diff orelse c.diff;
-        const mask = if (c.rolling) rolling.effective(c.negotiated_mask, j.required) else 0;
-        const mask_changed = c.rolling and mask != c.advertised_mask;
-        const changed = diff != c.diff;
-        c.assignments.append(.{ .job = j.retain(), .diff = diff, .target = try btc.shareTarget(diff), .mask = mask }) catch |err| {
-            j.release();
-            c.mutex.unlock();
-            return err;
+        if (!c.server.engine.live(j.id)) return null;
+        const sent: SentJob = blk: {
+            c.mutex.lock();
+            defer c.mutex.unlock();
+            if (c.last_sent >= j.id or !c.authorized) return null;
+            c.pruneLocked();
+            const max_assignments = @as(usize, c.server.config.runtime.keep_old_jobs) + c.server.config.runtime.max_retired_jobs + 2;
+            if (c.assignments.items.len >= max_assignments) return error.AssignmentCapacity;
+            const diff = c.pending_diff orelse c.diff;
+            const mask = if (c.rolling) rolling.effective(c.negotiated_mask, j.required) else 0;
+            const mask_changed = c.rolling and mask != c.advertised_mask;
+            const changed = diff != c.diff;
+            const target = try btc.shareTarget(diff);
+            c.assignments.append(.{ .job = j.retain(), .diff = diff, .target = target, .mask = mask }) catch |err| {
+                j.release();
+                return err;
+            };
+            c.diff = diff;
+            c.pending_diff = null;
+            c.advertised_mask = mask;
+            if (changed) c.vardiff.reset(rt.mono());
+            break :blk .{ .id = j.id, .clean = frame.clean or mask_changed or c.last_sent == 0, .mask_changed = mask_changed, .difficulty_changed = changed or c.last_sent == 0, .diff = diff };
         };
-        c.diff = diff;
-        c.pending_diff = null;
-        c.advertised_mask = mask;
-        if (changed) c.vardiff.reset(rt.mono());
-        c.mutex.unlock();
         var output = rt.List(u8).init(rt.alloc);
-        defer output.deinit();
-        if (changed or c.last_sent == 0) try output.print("{{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[{d}]}}\n", .{diff});
-        if (mask_changed) try output.print("{{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"{x:0>8}\"]}}\n", .{mask});
-        const clean = frame.clean or mask_changed or c.last_sent == 0;
-        try output.appendSlice(if (clean) j.notify_clean else j.notify_continue);
-        const timeout_ms = if (clean) @min(@as(i64, c.server.config.stratum.write_timeout_secs) * 1000, c.server.config.stratum.clean_broadcast_timeout_ms) else @as(i64, c.server.config.stratum.write_timeout_secs) * 1000;
-        const remaining = timeout_ms - (rt.mono() - frame.enqueued);
-        if (remaining <= 0) return error.CleanBroadcastTimeout;
-        try rt.write(c.stream, output.items, remaining);
+        errdefer output.deinit();
+        if (sent.difficulty_changed) try output.print("{{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[{d}]}}\n", .{sent.diff});
+        if (sent.mask_changed) try output.print("{{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"{x:0>8}\"]}}\n", .{c.advertised_mask});
+        try output.appendSlice(if (sent.clean) j.notify_clean else j.notify_continue);
+        const timeout_ms = if (sent.clean) @min(@as(i64, c.server.config.stratum.write_timeout_secs) * 1000, c.server.config.stratum.clean_broadcast_timeout_ms) else @as(i64, c.server.config.stratum.write_timeout_secs) * 1000;
+        return .{ .bytes = try output.toOwnedSlice(), .deadline = frame.enqueued + timeout_ms, .job = sent };
+    }
+    fn finishJob(c: *Client, sent: SentJob) void {
         c.mutex.lock();
-        c.last_sent = j.id;
-        if (clean) for (c.assignments.items) |*a| {
-            if (a.job.id != j.id) a.expires = if (mask_changed) 0 else @min(a.expires, rt.mono() + c.server.config.stratum.late_share_grace_ms);
+        c.last_sent = sent.id;
+        if (sent.clean) for (c.assignments.items) |*a| {
+            if (a.job.id != sent.id) a.expires = if (sent.mask_changed) 0 else @min(a.expires, rt.mono() + c.server.config.stratum.late_share_grace_ms);
         };
         c.mutex.unlock();
-        c.server.stats.setDiff(c.id, diff);
+        c.server.stats.setDiff(c.id, sent.diff);
     }
     fn request(c: *Client, line: []const u8) !void {
         // A normal submit is parsed entirely in stack storage.
@@ -416,7 +532,19 @@ const Client = struct {
             }
             if (p.len > 0) c.agent = Label.init(p[0].string);
             c.subscribed = true;
+            const difficulty = c.diff;
             c.mutex.unlock();
+            const s = c.server;
+            s.mutex.lock();
+            s.subscriptions += 1;
+            rt.log("miner subscribe", .{
+                .peer = c.stream.socket.address,
+                .en1 = c.ex1_hex.text(),
+                .ua = c.agent.text(),
+                .difficulty = difficulty,
+                .subscriptions = s.subscriptions,
+            });
+            s.mutex.unlock();
             return c.reply(id, .{ .{ .{ "mining.set_difficulty", c.ex1_hex.text() }, .{ "mining.notify", c.ex1_hex.text() } }, c.ex1_hex.text(), c.server.config.stratum.extranonce2_size });
         }
         if (std.mem.eql(u8, method, "mining.authorize")) {
@@ -432,11 +560,21 @@ const Client = struct {
                 return c.reject(id, 24, "Already authorized");
             }
             c.name = Label.init(p[0].string);
-            try c.server.stats.connect(c.id, c.name.text(), c.agent.text(), c.ex1_hex.text(), c.diff);
+            c.server.stats.connect(c.id, c.name.text(), c.agent.text(), c.ex1_hex.text(), c.diff) catch |err| {
+                c.mutex.unlock();
+                return err;
+            };
             // Queue authorization before allowing a concurrent broadcaster to queue work.
-            const response = try rt.json(rt.alloc, .{ .id = id, .result = true, .@"error" = @as(?bool, null) });
+            const response = rt.json(rt.alloc, .{ .id = id, .result = true, .@"error" = @as(?bool, null) }) catch |err| {
+                c.mutex.unlock();
+                return err;
+            };
             defer rt.alloc.free(response);
-            c.pushLocked(.{ .text = try std.fmt.allocPrint(rt.alloc, "{s}\n", .{response}) });
+            const line_out = std.fmt.allocPrint(rt.alloc, "{s}\n", .{response}) catch |err| {
+                c.mutex.unlock();
+                return err;
+            };
+            c.pushLocked(.{ .text = line_out });
             c.authorized = true;
             c.vardiff.reset(rt.mono());
             c.mutex.unlock();
@@ -548,7 +686,7 @@ const Client = struct {
         c.mutex.unlock();
         if (is_block) {
             const block = try a.job.block(h, cb);
-            c.server.submit.enqueue(block, a.job.height, c.name.text()) catch |err| {
+            c.server.submit.enqueue(block, a.job.height, .{ .agent = c.agent, .ex1 = c.ex1_hex }) catch |err| {
                 rt.alloc.free(block);
                 c.mutex.lock();
                 _ = c.seen.remove(hash);
@@ -567,3 +705,90 @@ const Client = struct {
         try c.reply(id, true);
     }
 };
+
+test "extranonce leasing continues beyond 4096 registered connections" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .extranonce1_size = 2, .max_connections = 1 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    const clients = try rt.alloc.alloc(Client, 5000);
+    defer rt.alloc.free(clients);
+    for (clients, 0..) |*client, index| {
+        client.* = undefined;
+        client.nonce = index;
+        try server.clients.put(index, client);
+    }
+    server.next_extranonce = 4999;
+    try std.testing.expectEqual(@as(u64, 5000), try server.nextExtranonceLocked());
+}
+
+test "extranonce leases remain unique until exhaustion and freed values are reused" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .extranonce1_size = 1 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    const clients = try rt.alloc.alloc(Client, 256);
+    defer rt.alloc.free(clients);
+    var used: [256]bool = @splat(false);
+    for (clients, 0..) |*client, index| {
+        const nonce = try server.nextExtranonceLocked();
+        try std.testing.expect(!used[@intCast(nonce)]);
+        used[@intCast(nonce)] = true;
+        client.* = undefined;
+        client.nonce = nonce;
+        try server.clients.put(index, client);
+    }
+    try std.testing.expectError(error.ExtranonceExhausted, server.nextExtranonceLocked());
+    const released = clients[12].nonce;
+    try std.testing.expect(server.clients.remove(12));
+    try std.testing.expectEqual(released, try server.nextExtranonceLocked());
+}
+
+test "eight-byte extranonce allocation wraps without overflowing" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .extranonce1_size = 8 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    server.next_extranonce = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(u64, 0), try server.nextExtranonceLocked());
+}
+
+test "reactor input buffering handles fragmented and pipelined requests with a fairness budget" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .send_queue_capacity = 128 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    try std.testing.expectEqual(@as(usize, 0), client.input.capacity);
+    try client.input.appendSlice("{\"id\":1,\"method\":\"mining.");
+    try client.consumeInput();
+    try std.testing.expectEqual(@as(usize, 0), client.queue_len);
+    try client.input.appendSlice("ping\",\"params\":[]}\n");
+    for (0..69) |_| try client.input.appendSlice("{\"id\":2,\"method\":\"mining.ping\",\"params\":[]}\n");
+    try client.consumeInput();
+    try std.testing.expect(client.runnable and client.queue_len == 32);
+    try client.consumeInput();
+    try std.testing.expect(client.runnable and client.queue_len == 64);
+    try client.consumeInput();
+    try std.testing.expect(!client.runnable and client.queue_len == 70);
+    try std.testing.expectEqual(@as(usize, 0), client.input.items.len);
+    try std.testing.expect(client.input.capacity < config.stratum.max_message_bytes);
+}
+
+test "reactor input buffering enforces the existing per-message byte limit" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .max_message_bytes = 1024 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    const oversized: [1024]u8 = @splat('x');
+    try client.input.appendSlice(&oversized);
+    try std.testing.expectError(error.MessageTooLarge, client.consumeInput());
+}

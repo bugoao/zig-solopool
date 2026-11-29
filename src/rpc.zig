@@ -4,6 +4,7 @@ const Config = @import("config.zig").Config;
 pub const Rpc = struct {
     config: *const Config,
     client: std.http.Client,
+    chain_logged: std.atomic.Value(bool) = .init(false),
     pub fn init(config: *const Config) Rpc {
         return .{ .config = config, .client = .{ .allocator = rt.alloc, .io = rt.io } };
     }
@@ -83,7 +84,7 @@ pub const Rpc = struct {
         };
         if (output.written().len > 32 * 1024 * 1024) return error.RpcResponseTooLarge;
         if (response.status != .ok and output.written().len == 0) {
-            rt.log("rpc_http_error", .{ .method = method, .status = @backingInt(response.status) });
+            rt.warn("RPC HTTP error", .{ .method = method, .status = @backingInt(response.status) });
             return error.RpcHttpError;
         }
         var parsed = rt.parse(rt.alloc, output.written()) catch |err| {
@@ -95,7 +96,7 @@ pub const Rpc = struct {
         errdefer parsed.deinit();
         const rpc_error = rt.get(parsed.value, "error");
         if (rpc_error != .null) {
-            rt.log("rpc_rejected", .{ .method = method, .code = rt.int(rt.get(rpc_error, "code"), 0), .message = rt.str(rt.get(rpc_error, "message")) });
+            rt.warn("RPC rejected", .{ .method = method, .code = rt.int(rt.get(rpc_error, "code"), 0), .message = rt.str(rt.get(rpc_error, "message")) });
             return error.RpcRejected;
         }
         if (response.status != .ok) return error.RpcHttpError;
@@ -128,5 +129,12 @@ pub const Rpc = struct {
             .regtest => "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
         };
         if (!std.mem.eql(u8, rt.str(rt.get(genesis.value, "result")), known)) return error.GenesisMismatch;
+        if (!r.chain_logged.swap(true, .monotonic)) rt.log("bitcoind chain verified", .{
+            .config_network = r.config.network,
+            .chain = rt.str(rt.get(result, "chain")),
+            .blocks = rt.int(rt.get(result, "blocks"), 0),
+            .headers = rt.int(rt.get(result, "headers"), 0),
+            .ibd = rt.boolean(rt.get(result, "initialblockdownload"), true),
+        });
     }
 };

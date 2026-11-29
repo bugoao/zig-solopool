@@ -19,14 +19,14 @@ FIELDS = {
     "BITCOIN_RPC_COOKIEFILE": "bitcoind.rpc_cookie_file", "BITCOIN_RPC_TIMEOUT": "bitcoind.rpc_timeout_ms", "BITCOIN_RPC_FAILURE_GRACE_MS": "bitcoind.failure_grace_ms",
     "BITCOIN_P2P_FAST_PEER": "bitcoind.p2p_fast_peer", "BITCOIN_P2P_FAST_JOB_TIMEOUT_MS": "bitcoind.p2p_fast_job_timeout_ms",
     "EXTRANONCE1_BYTES": "stratum.extranonce1_size", "EXTRANONCE2_BYTES": "stratum.extranonce2_size", "STRATUM_PORT": "stratum.listen_port", "STRATUM_HOST": "stratum.listen_addr",
-    "API_PORT": "api.listen_port", "API_HOST": "api.listen_addr", "P2P_FAST_PEER_UUID": "api.p2p_fast_peer_uuid",
+    "API_PORT": "api.listen_port", "API_HOST": "api.listen_addr", "API_PUBLIC_ORIGIN": "api.public_origin", "P2P_FAST_PEER_UUID": "api.p2p_fast_peer_uuid",
     "DIFFICULTY_MIN": "difficulty.min", "DIFFICULTY_MAX": "difficulty.max", "DIFFICULTY_DEFAULT": "difficulty.default",
     "DIFFICULTY_RETARGET_INTERVAL_SECONDS": "difficulty.retarget_time_secs", "DIFFICULTY_RETARGET_SHARE_BURST": "difficulty.retarget_share_burst",
     "DIFFICULTY_VARIANCE_PERCENT": "difficulty.variance_percent", "DIFFICULTY_RETARGET_SMOOTHING": "difficulty.retarget_smoothing",
     "DIFFICULTY_MAX_STEP_UP": "difficulty.max_step_up", "DIFFICULTY_MAX_STEP_UP_BURST": "difficulty.max_step_up_burst", "DIFFICULTY_MAX_STEP_DOWN": "difficulty.max_step_down",
     "POOL_IDENTIFIER": "coinbase.message",
 }
-NULLABLE = {"bitcoind.p2p_fast_peer", "api.p2p_fast_peer_uuid"}
+NULLABLE = {"bitcoind.p2p_fast_peer", "api.p2p_fast_peer_uuid", "api.public_origin"}
 FLOATS = {"difficulty." + name for name in (
     "min", "max", "default", "target_time_secs", "retarget_time_secs", "variance_percent",
     "retarget_smoothing", "max_step_up", "max_step_up_burst", "max_step_down")}

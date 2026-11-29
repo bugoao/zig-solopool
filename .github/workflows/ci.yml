@@ -31,11 +31,8 @@ jobs:
         run: python scripts/ci.py --stage build
       - name: Validate configuration conversion
         run: python tests/config_conversion.py --pool zig-out/release-fast/bin/zig-solopool
-      - name: Validate and smoke-test the Linux container
-        run: |
-          docker compose -f deploy/compose.yaml config --quiet
-          docker build -f deploy/Dockerfile -t zig-solopool:ci .
-          docker run --rm zig-solopool:ci --version
+      - name: Validate container mining, SIGTERM and state recovery
+        run: python scripts/ci.py --stage container
       - name: Collect receipts and logs on every outcome
         if: always()
         run: python scripts/ci.py --stage collect

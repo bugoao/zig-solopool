@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     try @import("shutdown.zig").install();
     defer @import("shutdown.zig").finish();
     run(init) catch |err| {
-        rt.log("startup_failed", .{ .reason = @errorName(err) });
+        rt.errorLog("startup failed", .{ .reason = @errorName(err) });
         return err;
     };
 }
@@ -39,17 +39,34 @@ fn run(init: std.process.Init) !void {
             return;
         } else return error.UnknownArgument;
     }
+    rt.log("loading config", .{ .path = path });
     const bytes = try rt.readFile(rt.alloc, path, 1024 * 1024);
     defer rt.alloc.free(bytes);
     var parsed = try std.json.parseFromSlice(Config, rt.alloc, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const c = &parsed.value;
     try c.validate();
-    rt.debug = std.ascii.eqlIgnoreCase(c.log_level, "debug");
+    rt.setLogLevel(c.log_level);
     if (check) {
-        rt.log("config_valid", .{ .network = c.network, .payout = c.coinbase.address });
+        rt.log("config valid", .{ .network = c.network, .coinbase = c.coinbase.address });
         return;
     }
+    const stratum_addr = try std.Io.net.IpAddress.parse(c.stratum.listen_addr, c.stratum.listen_port);
+    var api_buffer: [128]u8 = undefined;
+    const api_addr = if (c.api.enabled) try std.fmt.bufPrint(&api_buffer, "{f}", .{try std.Io.net.IpAddress.parse(c.api.listen_addr, c.api.listen_port)}) else "disabled";
+    var rpc_uri = try std.Uri.parse(c.bitcoind.rpc_url);
+    rpc_uri.user = null;
+    rpc_uri.password = null;
+    rpc_uri.query = null;
+    rpc_uri.fragment = null;
+    rt.log("booting zig-solopool", .{
+        .network = c.network,
+        .stratum = stratum_addr,
+        .api = api_addr,
+        .coinbase = c.coinbase.address,
+        .rpc = rt.fmt("{f}", .{rpc_uri}),
+        .data_dir = c.runtime.data_dir,
+    });
     try rt.mkdir(c.runtime.data_dir);
     const stats_path = try std.fs.path.join(rt.alloc, &.{ c.runtime.data_dir, "stats.json" });
     defer rt.alloc.free(stats_path);
@@ -91,19 +108,19 @@ fn run(init: std.process.Init) !void {
         defer zmq.deinit();
         try zmq.start(c, &engine);
         defer zmq.stop();
-        rt.log("pool_ready", .{ .network = c.network, .payout = c.coinbase.address, .zig = @import("builtin").zig_version_string });
+        rt.debugLog("pool ready", .{ .zig = @import("builtin").zig_version_string });
         const deadline = if (run_seconds > 0) rt.mono() + @as(i64, run_seconds) * 1000 else std.math.maxInt(i64);
         var last_save = rt.mono();
         while (!rt.stopping.load(.acquire) and rt.mono() < deadline) {
             if (rt.mono() - last_save >= @as(i64, c.runtime.stats_interval_secs) * 1000) {
                 stats.sample();
-                stats.save(stats_path) catch |err| rt.log("stats_save_failed", .{ .reason = @errorName(err) });
+                stats.save(stats_path) catch |err| rt.warn("stats save failed", .{ .reason = @errorName(err) });
                 last_save = rt.mono();
             }
             rt.sleep(50);
         }
         rt.stopping.store(true, .release);
-        rt.log("pool_stopping", .{});
+        rt.log("pool stopping", .{});
     }
     // Persist after every producer has joined, including an in-flight submit.
     try stats.save(stats_path);

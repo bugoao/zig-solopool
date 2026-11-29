@@ -27,6 +27,41 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
     await page.screenshot({ path: path.join(output, "dashboard-desktop.png"), fullPage: true });
     results.push("live_dashboard_activity_and_privacy");
 
+    for (const view of ["workers", "shares", "blocks"]) {
+      const response = await page.request.get(new URL("/api/" + view, server.dashboard).href);
+      const rows = await response.json();
+      assert.ok(rows.length, view + " should contain the dev miner's activity");
+      for (const row of rows) {
+        for (const key of ["name", "worker", "sessionId", "peer", "ip"]) assert.equal(Object.hasOwn(row, key), false);
+        assert.equal(typeof row.userAgent, "string");
+        assert.equal(typeof row.extranonce1, "string");
+      }
+      await page.locator(`[data-tab="${view}"]`).click();
+      await page.waitForFunction(({ view, expected }) => {
+        const column = view === "blocks" ? 2 : 0;
+        return [...document.querySelectorAll("#tbody tr")].some((row) => row.cells[column]?.textContent === expected);
+      }, { view, expected: rows[0].userAgent + " · en1=" + rows[0].extranonce1 });
+    }
+    results.push("all_activity_tabs_and_api_use_only_ua_and_en1");
+
+    const fallbacks = await page.evaluate(() => {
+      const savedState = state, savedTab = tab;
+      const legacy = { name: "bc1qprivateaddress.worker", worker: "bc1qprivateaddress.worker", sessionId: 12345 };
+      const rendered = [];
+      try {
+        for (const view of ["workers", "shares", "blocks"]) {
+          state = { workers: [legacy], shares: [legacy], blocks: [legacy] };
+          tab = view;
+          render();
+          rendered.push(document.querySelector("#tbody tr").cells[view === "blocks" ? 2 : 0].textContent);
+        }
+      } finally { state = savedState; tab = savedTab; render(); }
+      return rendered;
+    });
+    assert.deepEqual(fallbacks, ["Unknown", "Unknown", "Unknown"]);
+    await page.locator('[data-tab="workers"]').click();
+    results.push("missing_identity_never_falls_back_to_private_legacy_fields");
+
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: path.join(output, "dashboard-mobile.png"), fullPage: true });

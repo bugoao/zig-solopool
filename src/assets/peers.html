@@ -88,7 +88,8 @@
           if (!r.ok) {
             let e = {};
             try { e = await r.json(); } catch {}
-            throw Error(e.error || "登录失败");
+            const messages = { origin_mismatch: "登录来源校验失败，请检查反向代理的域名与来源配置。", login_rate_limited: "登录尝试过于频繁，请等待一分钟后再试。" };
+            throw Error(messages[e.code] || e.error || "登录失败");
           }
           location.reload();
         } catch (e) {

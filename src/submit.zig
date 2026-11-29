@@ -9,12 +9,13 @@ const Candidate = struct {
     bytes: []u8,
     hash: btc.Hash,
     height: u32,
-    worker: metrics.Label,
+    identity: metrics.Identity,
     attempts: u32 = 0,
     due: i64 = 0,
     persisted: bool = false,
 };
-const Saved = struct { version: u32 = 1, block: []const u8, height: u32, worker: []const u8, attempts: u32 = 0 };
+// Legacy pending files may contain a username; never use it as public identity.
+const Saved = struct { version: u32 = 1, block: []const u8, height: u32, worker: []const u8 = "", identity: metrics.Identity = .{}, attempts: u32 = 0 };
 
 pub const Submitter = struct {
     config: *const Config,
@@ -50,7 +51,7 @@ pub const Submitter = struct {
         rt.alloc.destroy(c);
     }
     /// Takes ownership of bytes on success. Hash de-duplication spans connections.
-    pub fn enqueue(s: *Submitter, bytes: []u8, height: u32, worker: []const u8) !void {
+    pub fn enqueue(s: *Submitter, bytes: []u8, height: u32, identity: metrics.Identity) !void {
         if (bytes.len < 81 or bytes.len > 4000000) return error.InvalidCandidate;
         const hash = btc.hash(bytes[0..80]);
         s.mutex.lock();
@@ -62,12 +63,12 @@ pub const Submitter = struct {
         if (s.pending.items.len >= s.config.runtime.max_pending_blocks or rt.stopping.load(.acquire)) return error.SubmitQueueFull;
         const c = try rt.alloc.create(Candidate);
         errdefer rt.alloc.destroy(c);
-        c.* = .{ .bytes = bytes, .hash = hash, .height = height, .worker = metrics.Label.init(worker) };
+        c.* = .{ .bytes = bytes, .hash = hash, .height = height, .identity = identity };
         try s.pending.ensureUnusedCapacity(1);
         try s.known.put(hash, {});
-        s.stats.block(hash, height, worker, "queued", false);
+        s.stats.block(hash, height, identity, "queued", false);
         s.pending.appendAssumeCapacity(c);
-        rt.log("ALERT_block_found", .{ .height = height, .bytes = bytes.len });
+        rt.log("block found", .{ .height = height, .bytes = bytes.len });
     }
     fn filename(s: *Submitter, c: *const Candidate, failed: bool) ![]u8 {
         const hash = try btc.display(rt.alloc, c.hash);
@@ -79,7 +80,7 @@ pub const Submitter = struct {
         defer rt.alloc.free(path);
         const hex = try btc.hex(rt.alloc, c.bytes);
         defer rt.alloc.free(hex);
-        const bytes = try rt.json(rt.alloc, Saved{ .block = hex, .height = c.height, .worker = c.worker.text(), .attempts = c.attempts });
+        const bytes = try rt.json(rt.alloc, Saved{ .block = hex, .height = c.height, .identity = c.identity, .attempts = c.attempts });
         defer rt.alloc.free(bytes);
         try rt.atomicFile(path, bytes);
         c.persisted = true;
@@ -103,19 +104,25 @@ pub const Submitter = struct {
             const bytes = try rt.readFile(rt.alloc, path, 9 * 1024 * 1024);
             defer rt.alloc.free(bytes);
             var parsed = std.json.parseFromSlice(Saved, rt.alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
-                rt.log("pending_recovery_invalid", .{ .file = entry.name, .reason = @errorName(err) });
+                rt.errorLog("pending block recovery invalid", .{ .file = entry.name, .reason = @errorName(err) });
                 s.healthy.store(false, .release);
                 continue;
             };
             defer parsed.deinit();
             const block = try btc.decode(rt.alloc, parsed.value.block);
             errdefer rt.alloc.free(block);
-            try s.enqueue(block, parsed.value.height, parsed.value.worker);
+            try s.enqueue(block, parsed.value.height, parsed.value.identity);
         }
     }
     pub fn start(s: *Submitter) !void {
         try s.recover();
         s.thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{s});
+        rt.log("block submit queue ready", .{
+            .mode = "submit_first_persist_on_retry",
+            .rpc_errors_before_persist = @as(u32, 3),
+            .pending_dir = s.pending_dir,
+            .failed_dir = s.failed_dir,
+        });
     }
     pub fn join(s: *Submitter) void {
         if (s.thread) |t| {
@@ -131,20 +138,20 @@ pub const Submitter = struct {
         const result = rt.get(response.value, "result");
         const text = rt.str(result);
         if (result == .null or std.mem.eql(u8, text, "duplicate")) {
-            s.stats.block(c.hash, c.height, c.worker.text(), "accepted", true);
+            s.stats.block(c.hash, c.height, c.identity, "accepted", true);
             s.removePending(c);
             s.engine.refresh_requested.store(true, .release);
-            rt.log("ALERT_block_accepted", .{ .height = c.height });
+            rt.log("block accepted", .{ .height = c.height });
             return true;
         }
-        s.stats.block(c.hash, c.height, c.worker.text(), text, false);
+        s.stats.block(c.hash, c.height, c.identity, text, false);
         if (std.mem.eql(u8, text, "inconclusive") or std.mem.eql(u8, text, "duplicate-inconclusive") or std.mem.eql(u8, text, "prev-blk-not-found")) {
             try s.persist(c, false);
             return false;
         }
         try s.persist(c, true);
         s.removePending(c);
-        rt.log("ALERT_block_rejected", .{ .height = c.height, .reason = text });
+        rt.warn("block rejected", .{ .height = c.height, .reason = text });
         return true;
     }
     fn run(s: *Submitter) void {
@@ -164,10 +171,10 @@ pub const Submitter = struct {
             };
             c.attempts += 1;
             const done = s.attempt(c) catch |err| blk: {
-                rt.log("block_submit_retry", .{ .height = c.height, .attempt = c.attempts, .reason = @errorName(err) });
+                rt.warn("block submit retry", .{ .height = c.height, .attempt = c.attempts, .reason = @errorName(err) });
                 if (c.attempts >= 3 or rt.stopping.load(.acquire)) s.persist(c, false) catch |save_err| {
                     s.healthy.store(false, .release);
-                    rt.log("ALERT_block_persist_failed", .{ .reason = @errorName(save_err) });
+                    rt.errorLog("block persist failed", .{ .reason = @errorName(save_err) });
                 };
                 break :blk false;
             };
@@ -188,7 +195,7 @@ pub const Submitter = struct {
         defer s.mutex.unlock();
         for (s.pending.items) |c| s.persist(c, false) catch |err| {
             s.healthy.store(false, .release);
-            rt.log("ALERT_block_persist_failed", .{ .reason = @errorName(err) });
+            rt.errorLog("block persist failed", .{ .reason = @errorName(err) });
         };
     }
 };

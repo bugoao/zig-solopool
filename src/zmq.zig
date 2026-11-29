@@ -2,6 +2,7 @@
 //! No libzmq runtime dependency; all lengths and multipart boundaries are checked.
 const std = @import("std");
 const rt = @import("runtime.zig");
+const btc = @import("bitcoin.zig");
 const p2p = @import("p2p.zig");
 const Engine = @import("engine.zig").Engine;
 const Config = @import("config.zig").Config;
@@ -55,7 +56,7 @@ const Listener = struct {
     fn run(l: *Listener) void {
         while (!l.stopped.load(.acquire) and !rt.stopping.load(.acquire)) {
             l.session() catch |err| {
-                if (rt.debug) rt.log("zmq_reconnecting", .{ .endpoint = l.endpoint.text, .reason = @errorName(err) });
+                rt.debugLog("ZMQ reconnecting", .{ .endpoint = l.endpoint.text, .reason = @errorName(err) });
             };
             for (0..10) |_| {
                 if (l.stopped.load(.acquire) or rt.stopping.load(.acquire)) break;
@@ -84,8 +85,9 @@ const Listener = struct {
         try validateReady(handshake.payload);
         try send(stream, 0, "\x01hashblock");
         try send(stream, 0, "\x01rawblock");
-        rt.log("zmq_ready", .{ .endpoint = l.endpoint.text });
+        rt.log("ZMQ connected", .{ .endpoint = rt.fmt("tcp://{s}", .{l.endpoint.text}) });
         var multipart: Multipart = .{};
+        var notification_hash: btc.Hash = undefined;
         var multipart_started: i64 = 0;
         while (!l.stopped.load(.acquire) and !rt.stopping.load(.acquire)) {
             if (multipart.part != 0 and rt.mono() - multipart_started > 3000) return error.ZmtpMultipartTimeout;
@@ -105,10 +107,26 @@ const Listener = struct {
                 continue;
             }
             if (multipart.part == 0) multipart_started = rt.mono();
-            if (try multipart.push(frame.flags, frame.payload)) {
+            const part = multipart.part;
+            const topic = multipart.topic;
+            const complete = try multipart.push(frame.flags, frame.payload);
+            if (part == 1 and topic != .unknown) {
+                if (topic == .hashblock) {
+                    // Core publishes hashblock in display order (big endian).
+                    @memcpy(&notification_hash, frame.payload[0..32]);
+                } else {
+                    notification_hash = btc.hash(frame.payload[0..80]);
+                    std.mem.reverse(u8, &notification_hash);
+                }
+            }
+            if (complete) {
                 _ = l.received.fetchAdd(1, .monotonic);
                 _ = l.engine.zmq_notifications.fetchAdd(1, .monotonic);
-                l.engine.zmq_requested.store(true, .release);
+                _ = l.engine.zmq_requested.fetchOr(if (topic == .hashblock) 1 else 2, .release);
+                rt.log("ZMQ block notification received", .{
+                    .source = if (topic == .hashblock) "zmq_hashblock" else "zmq_rawblock",
+                    .hash = rt.fmt("{x}", .{&notification_hash}),
+                });
             }
         }
     }

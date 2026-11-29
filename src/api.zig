@@ -8,6 +8,7 @@ const Stratum = @import("stratum.zig").Server;
 const Submitter = @import("submit.zig").Submitter;
 const peers_module = @import("peers.zig");
 const Manager = peers_module.Manager;
+const Origin = @import("http_origin.zig").Origin;
 const Request = struct {
     method: []const u8,
     target: []const u8,
@@ -53,7 +54,7 @@ pub const Server = struct {
         s.listener = try address.listen(rt.io, .{ .reuse_address = true });
         s.listening.store(true, .release);
         s.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, acceptLoop, .{s});
-        rt.log("api_listening", .{ .host = s.config.api.listen_addr, .port = s.config.api.listen_port });
+        rt.log("HTTP API dashboard running", .{ .addr = s.listener.?.socket.address });
     }
     pub fn stop(s: *Server) void {
         if (!s.listening.swap(false, .acq_rel)) return;
@@ -155,7 +156,8 @@ pub const Server = struct {
             }
             if (std.mem.eql(u8, r.path, "/api/p2p-fast/authenticate")) {
                 if (!std.mem.eql(u8, r.method, "POST")) return jsonResponse(a, stream, 405, .{ .@"error" = "Method not allowed" });
-                if (!s.sameOrigin(r) or !s.allowLoginAttempt()) return jsonResponse(a, stream, 403, .{ .@"error" = "Authentication unavailable" });
+                if (!s.sameOrigin(r)) return jsonResponse(a, stream, 403, .{ .@"error" = "Request origin does not match the management address", .code = "origin_mismatch" });
+                if (!s.allowLoginAttempt()) return response(stream, 429, "application/json; charset=utf-8", try rt.json(a, .{ .@"error" = "Too many login attempts; retry after one minute", .code = "login_rate_limited" }), "Retry-After: 60\r\n");
                 const value = try std.json.parseFromSliceLeaky(std.json.Value, a, r.body, .{ .allocate = .alloc_always });
                 const supplied = field(value, "uuid");
                 if (supplied != .string or !uuidEqual(supplied.string, s.config.api.p2p_fast_peer_uuid.?)) return jsonResponse(a, stream, 401, .{ .@"error" = "Invalid UUID" });
@@ -168,7 +170,7 @@ pub const Server = struct {
                 s.csrf = csrf;
                 s.session_started = rt.mono();
                 s.mutex.unlock();
-                const secure = std.mem.startsWith(u8, r.header("origin"), "https://");
+                const secure = (try Origin.parse(r.header("origin"))).scheme == .https;
                 const headers = try std.fmt.allocPrint(a, "Set-Cookie: p2p_session={s}; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict{s}\r\n", .{ session, if (secure) "; Secure" else "" });
                 return response(stream, 200, "application/json; charset=utf-8", try rt.json(a, .{ .authenticated = true, .csrfToken = csrf }), headers);
             }
@@ -228,13 +230,13 @@ pub const Server = struct {
         s.login_attempts += 1;
         return true;
     }
-    fn sameOrigin(_: *Server, r: Request) bool {
+    fn sameOrigin(s: *Server, r: Request) bool {
         if (std.mem.eql(u8, r.header("sec-fetch-site"), "cross-site")) return false;
-        const origin = r.header("origin");
-        const separator = std.mem.indexOf(u8, origin, "://") orelse return false;
-        if (!std.mem.eql(u8, origin[0..separator], "http") and !std.mem.eql(u8, origin[0..separator], "https")) return false;
-        const authority = origin[separator + 3 ..];
-        return authority.len > 0 and std.mem.indexOfScalar(u8, authority, '/') == null and std.ascii.eqlIgnoreCase(authority, r.header("host"));
+        const origin = Origin.parse(r.header("origin")) catch return false;
+        // Forwarded headers are not trusted implicitly. A proxy which rewrites
+        // Host must use an explicit external origin in the server config.
+        if (s.config.api.public_origin) |configured| return origin.eql(Origin.parse(configured) catch return false);
+        return origin.matchesAuthority(r.header("host"));
     }
     fn managementPage(s: *Server, a: std.mem.Allocator, r: Request) ![]u8 {
         const source = @embedFile("assets/peers.html");
@@ -306,20 +308,18 @@ pub const Server = struct {
         var parts = std.mem.splitScalar(u8, suffix, '/');
         const address = try decodeUri(a, parts.next() orelse "");
         if (!std.mem.eql(u8, address, s.config.coinbase.address)) return jsonResponse(a, stream, 404, .{ .@"error" = "Address not found" });
-        const all = try s.stats.workers(a, false);
         const second = parts.next();
-        if (second == null) return jsonResponse(a, stream, 200, .{ .bestDifficulty = s.stats.stats().totals.best_difficulty, .workersCount = all.len, .workers = all });
+        if (second == null) {
+            const all = try s.stats.workers(a, false);
+            return jsonResponse(a, stream, 200, .{ .bestDifficulty = s.stats.stats().totals.best_difficulty, .workersCount = all.len, .workers = all });
+        }
         if (std.mem.eql(u8, second.?, "chart")) return jsonResponse(a, stream, 200, try s.stats.chart(a));
         const worker_name = try decodeUri(a, second.?);
         const session_text = parts.next();
-        var filtered = rt.List(@import("metrics.zig").WorkerDto).init(a);
-        for (all) |w| {
-            if (!std.mem.eql(u8, w.name, worker_name)) continue;
-            if (session_text) |text| if (w.sessionId != (std.fmt.parseInt(u64, text, 10) catch return error.InvalidSession)) continue;
-            try filtered.append(w);
-        }
-        if (filtered.items.len == 0) return jsonResponse(a, stream, 404, .{ .@"error" = "Worker not found" });
-        return jsonResponse(a, stream, 200, .{ .name = worker_name, .workers = filtered.items, .chartData = try s.stats.workerChart(a, worker_name, if (session_text) |text| try std.fmt.parseInt(u64, text, 10) else null) });
+        const session = if (session_text) |text| std.fmt.parseInt(u64, text, 10) catch return error.InvalidSession else null;
+        const filtered = try s.stats.clientWorkers(a, worker_name, session);
+        if (filtered.len == 0) return jsonResponse(a, stream, 404, .{ .@"error" = "Worker not found" });
+        return jsonResponse(a, stream, 200, .{ .workers = filtered, .chartData = try s.stats.workerChart(a, worker_name, session) });
     }
 };
 fn field(v: std.json.Value, key: []const u8) std.json.Value {
@@ -436,6 +436,7 @@ fn response(stream: rt.Stream, status: u16, content_type: []const u8, body: []co
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",

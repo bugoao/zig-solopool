@@ -8,7 +8,8 @@ pub const Config = struct {
         listen_port: u16 = 3333,
         extranonce1_size: u8 = 4,
         extranonce2_size: u8 = 8,
-        max_connections: u32 = 256,
+        // Accepted only for compatibility with old configs; the value is ignored.
+        max_connections: ?u64 = null,
         max_message_bytes: u32 = 65536,
         send_queue_capacity: u32 = 64,
         write_timeout_secs: u32 = 5,
@@ -31,7 +32,7 @@ pub const Config = struct {
     coinbase: struct { address: []const u8 = "", message: []const u8 = "ZigSolo", segwit_commitment: bool = true } = .{},
     difficulty: Difficulty = .{},
     runtime: struct { data_dir: []const u8 = "data", keep_old_jobs: u8 = 3, max_retired_jobs: u8 = 8, retired_job_max_age_secs: u32 = 15, max_retained_transaction_bytes: u64 = 67108864, max_share_keys: u32 = 16384, max_pending_blocks: u32 = 256, stats_interval_secs: u32 = 30 } = .{},
-    api: struct { enabled: bool = true, listen_addr: []const u8 = "127.0.0.1", listen_port: u16 = 7152, p2p_fast_peer_uuid: ?[]const u8 = null } = .{},
+    api: struct { enabled: bool = true, listen_addr: []const u8 = "127.0.0.1", listen_port: u16 = 7152, public_origin: ?[]const u8 = null, p2p_fast_peer_uuid: ?[]const u8 = null } = .{},
     p2p: struct { enabled: bool = true, auto_enabled: bool = true, target_peers: u16 = 30, inactive_hours: u16 = 24, fixed_inactive_hours: u16 = 24, enable_ipv6: bool = false, discovery_seeds: []const []const u8 = &.{}, allow_regtest_fast: bool = true, regtest_discovery: bool = false } = .{},
     pub fn chain(c: *const Config) !addr.Network {
         if (std.mem.eql(u8, c.network, "mainnet") or std.mem.eql(u8, c.network, "bitcoin")) return .mainnet;
@@ -43,7 +44,6 @@ pub const Config = struct {
         const n = try c.chain();
         if (c.bitcoind.rpc_url.len == 0 or (c.bitcoind.rpc_cookie_file.len == 0 and (c.bitcoind.rpc_user.len == 0 or c.bitcoind.rpc_password.len == 0))) return error.RpcCredentialsRequired;
         if (c.stratum.extranonce1_size < 1 or c.stratum.extranonce1_size > 8 or c.stratum.extranonce2_size < 1 or c.stratum.extranonce2_size > 8) return error.InvalidExtranonceSize;
-        if (c.stratum.max_connections < 1 or c.stratum.max_connections > 4096 or (c.stratum.extranonce1_size < 4 and c.stratum.max_connections > (@as(u32, 1) << @as(u5, @intCast(c.stratum.extranonce1_size * 8))))) return error.InvalidConnectionLimit;
         if (c.stratum.max_message_bytes < 1024 or c.stratum.max_message_bytes > 1048576 or c.stratum.send_queue_capacity < 4 or c.stratum.send_queue_capacity > 4096 or c.stratum.write_timeout_secs < 1 or c.stratum.write_timeout_secs > 300) return error.InvalidStratumLimits;
         if (c.stratum.clean_broadcast_timeout_ms < 100 or c.stratum.clean_broadcast_timeout_ms > 30000 or c.stratum.late_share_grace_ms > 30000 or c.stratum.listen_port == 0 or (c.api.enabled and c.api.listen_port == 0)) return error.InvalidStratumLimits;
         _ = try addr.decode(c.coinbase.address, n);
@@ -51,6 +51,7 @@ pub const Config = struct {
         if (c.bitcoind.rpc_timeout_ms < 100 or c.bitcoind.rpc_timeout_ms > 120000 or c.bitcoind.failure_grace_ms > 120000 or c.bitcoind.p2p_fast_job_timeout_ms < 100 or c.bitcoind.p2p_fast_job_timeout_ms > 30000) return error.InvalidRpcLimits;
         if (c.runtime.retired_job_max_age_secs < 1 or c.runtime.retired_job_max_age_secs > 300 or c.runtime.stats_interval_secs < 1 or c.runtime.max_retained_transaction_bytes > 17179869184) return error.InvalidRuntimeLimits;
         try c.difficulty.validate();
+        if (c.api.public_origin) |origin| _ = @import("http_origin.zig").Origin.parse(origin) catch return error.InvalidPublicOrigin;
         if (c.api.p2p_fast_peer_uuid) |uuid| {
             if (uuid.len != 36) return error.InvalidManagementUuid;
             for (uuid, 0..) |ch, i| {
@@ -87,3 +88,17 @@ pub const Difficulty = struct {
         if (d.min <= 0 or d.max < d.min or d.max > 1e18 or d.default < d.min or d.default > d.max or d.target_time_secs < 0.1 or d.retarget_time_secs < 0.1 or d.retarget_share_burst < 2 or d.variance_percent < 0 or d.variance_percent > 90 or d.retarget_smoothing < 0.05 or d.retarget_smoothing > 1 or d.max_step_up < 1.1 or d.max_step_up_burst < d.max_step_up or d.max_step_down <= 0 or d.max_step_down >= 1) return error.InvalidDifficulty;
     }
 };
+
+test "legacy connection counts do not restrict config or extranonce size" {
+    var c: Config = .{
+        .network = "regtest",
+        .bitcoind = .{ .rpc_user = "test", .rpc_password = "test" },
+        .coinbase = .{ .address = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn" },
+        .stratum = .{ .extranonce1_size = 1 },
+    };
+    try c.validate();
+    for ([_]u64{ 0, 1, 256, 4096, 4097, std.math.maxInt(u64) }) |legacy_limit| {
+        c.stratum.max_connections = legacy_limit;
+        try c.validate();
+    }
+}

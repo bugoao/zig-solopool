@@ -30,12 +30,15 @@ pub const Worker = struct {
     buckets: [121]Bucket = @splat(.{}),
 };
 pub const Totals = struct { accepted: u64 = 0, rejected: u64 = 0, stale: u64 = 0, duplicates: u64 = 0, low_diff: u64 = 0, blocks_found: u64 = 0, blocks_accepted: u64 = 0, best_difficulty: f64 = 0, slow_disconnects: u64 = 0, validation_ns: u64 = 0, validation_samples: u64 = 0 };
-const Share = struct { worker: Label, hash: btc.Hash, difficulty: f64, assigned: f64, time: i64, block: bool };
-pub const Block = struct { hash: btc.Hash, height: u32, worker: Label, time: i64, result: Label, accepted: bool = false };
+pub const Identity = struct { agent: Label = .{}, ex1: Label = .{} };
+const Share = struct { identity: Identity, hash: btc.Hash, difficulty: f64, assigned: f64, time: i64, block: bool };
+// Keep the legacy worker field readable in version-1 snapshots, but never publish it.
+pub const Block = struct { hash: btc.Hash, height: u32, worker: Label = .{}, identity: Identity = .{}, time: i64, result: Label, accepted: bool = false };
 pub const Point = struct { time: i64, hashrate: f64, workers: usize };
-pub const WorkerDto = struct { sessionId: u64, name: []const u8, userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
-pub const ShareDto = struct { worker: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
-pub const BlockDto = struct { hash: []const u8, height: u32, worker: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
+// Public miner identity is UA + en1 only; usernames can contain payout addresses.
+pub const WorkerDto = struct { userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
+pub const ShareDto = struct { userAgent: []const u8, extranonce1: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
+pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
 const SavedWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
 const Saved = struct { version: u32 = 1, totals: Totals, workers: []const SavedWorker, blocks: []const Block, chart: []const Point };
 pub const Metrics = struct {
@@ -65,6 +68,7 @@ pub const Metrics = struct {
     pub fn connect(m: *Metrics, id: u64, name: []const u8, agent: []const u8, ex1: []const u8, diff: f64) !void {
         m.mutex.lock();
         defer m.mutex.unlock();
+        // Evict disconnected history when possible; never reject an active worker.
         if (m.workers_map.count() >= 4096) {
             var it = m.workers_map.iterator();
             var oldest: ?u64 = null;
@@ -77,17 +81,19 @@ pub const Metrics = struct {
             }
             if (oldest) |key| {
                 _ = m.workers_map.remove(key);
-            } else return error.WorkerHistoryFull;
+            }
         }
         try m.workers_map.put(id, .{ .id = id, .name = Label.init(name), .agent = Label.init(agent), .ex1 = Label.init(ex1), .diff = diff, .start_ms = rt.now(), .last_ms = rt.now() });
     }
-    pub fn disconnect(m: *Metrics, id: u64) void {
+    pub fn disconnect(m: *Metrics, id: u64) struct { shares: u64, best_diff: f64 } {
         m.mutex.lock();
         defer m.mutex.unlock();
         if (m.workers_map.getPtr(id)) |w| {
             w.active = false;
             w.last_ms = rt.now();
+            return .{ .shares = w.accepted, .best_diff = w.best };
         }
+        return .{ .shares = 0, .best_diff = 0 };
     }
     pub fn setDiff(m: *Metrics, id: u64, diff: f64) void {
         m.mutex.lock();
@@ -117,15 +123,15 @@ pub const Metrics = struct {
         m.total.validation_ns +%= ns;
         m.total.validation_samples += 1;
         add(&m.buckets, time, assigned);
-        var name: Label = .{};
+        var identity: Identity = .{};
         if (m.workers_map.getPtr(id)) |w| {
             w.accepted += 1;
             w.best = @max(w.best, actual);
             w.last_ms = time;
             add(&w.buckets, time, assigned);
-            name = w.name;
+            identity = .{ .agent = w.agent, .ex1 = w.ex1 };
         }
-        m.shares_ring[m.share_next] = .{ .worker = name, .hash = hash, .difficulty = actual, .assigned = assigned, .time = time, .block = is_block };
+        m.shares_ring[m.share_next] = .{ .identity = identity, .hash = hash, .difficulty = actual, .assigned = assigned, .time = time, .block = is_block };
         m.share_next = (m.share_next + 1) % 128;
         m.share_count = @min(m.share_count + 1, 128);
     }
@@ -141,7 +147,7 @@ pub const Metrics = struct {
         }
         if (m.workers_map.getPtr(id)) |w| w.rejected += 1;
     }
-    pub fn block(m: *Metrics, hash: btc.Hash, height: u32, worker: []const u8, result: []const u8, accepted: bool) void {
+    pub fn block(m: *Metrics, hash: btc.Hash, height: u32, identity: Identity, result: []const u8, accepted: bool) void {
         m.mutex.lock();
         defer m.mutex.unlock();
         for (m.blocks_list.items) |*b| {
@@ -150,13 +156,14 @@ pub const Metrics = struct {
                 b.result = Label.init(result);
                 b.accepted = accepted;
                 b.time = rt.now();
+                if (identity.agent.len > 0 or identity.ex1.len > 0) b.identity = identity;
                 return;
             }
         }
         m.total.blocks_found += 1;
         if (accepted) m.total.blocks_accepted += 1;
         if (m.blocks_list.items.len >= 4096) _ = m.blocks_list.orderedRemove(0);
-        m.blocks_list.append(.{ .hash = hash, .height = height, .worker = Label.init(worker), .time = rt.now(), .result = Label.init(result), .accepted = accepted }) catch {};
+        m.blocks_list.append(.{ .hash = hash, .height = height, .identity = identity, .time = rt.now(), .result = Label.init(result), .accepted = accepted }) catch {};
     }
     pub fn stats(m: *Metrics) struct { totals: Totals, hashrate: f64, connections: usize, uptime: i64, validation_avg_ns: u64 } {
         m.mutex.lock();
@@ -169,6 +176,12 @@ pub const Metrics = struct {
         return .{ .totals = m.total, .hashrate = rate(&m.buckets, rt.now(), m.started), .connections = count, .uptime = @divFloor(rt.now() - m.started, 1000), .validation_avg_ns = m.total.validation_ns / @max(1, m.total.validation_samples) };
     }
     pub fn workers(m: *Metrics, a: std.mem.Allocator, active_only: bool) ![]WorkerDto {
+        return m.filteredWorkers(a, active_only, null, null);
+    }
+    pub fn clientWorkers(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]WorkerDto {
+        return m.filteredWorkers(a, false, name, session);
+    }
+    fn filteredWorkers(m: *Metrics, a: std.mem.Allocator, active_only: bool, name: ?[]const u8, session: ?u64) ![]WorkerDto {
         m.mutex.lock();
         defer m.mutex.unlock();
         var out = rt.List(WorkerDto).init(a);
@@ -176,7 +189,9 @@ pub const Metrics = struct {
         var it = m.workers_map.valueIterator();
         while (it.next()) |w| {
             if (active_only and !w.active) continue;
-            try out.append(.{ .sessionId = w.id, .name = try a.dupe(u8, w.name.text()), .userAgent = try a.dupe(u8, w.agent.text()), .extranonce1 = try a.dupe(u8, w.ex1.text()), .active = w.active, .startTime = w.start_ms, .lastSeen = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .bestDifficulty = w.best, .difficulty = w.diff, .hashRate = if (w.active) rate(&w.buckets, rt.now(), w.start_ms) else 0 });
+            if (name) |value| if (!std.mem.eql(u8, w.name.text(), value)) continue;
+            if (session) |value| if (w.id != value) continue;
+            try out.append(.{ .userAgent = try a.dupe(u8, w.agent.text()), .extranonce1 = try a.dupe(u8, w.ex1.text()), .active = w.active, .startTime = w.start_ms, .lastSeen = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .bestDifficulty = w.best, .difficulty = w.diff, .hashRate = if (w.active) rate(&w.buckets, rt.now(), w.start_ms) else 0 });
         }
         return out.toOwnedSlice();
     }
@@ -186,7 +201,7 @@ pub const Metrics = struct {
         const out = try a.alloc(ShareDto, m.share_count);
         for (out, 0..) |*o, i| {
             const s = &m.shares_ring[(m.share_next + 128 - 1 - i) % 128];
-            o.* = .{ .worker = try a.dupe(u8, s.worker.text()), .hash = try btc.display(a, s.hash), .difficulty = s.difficulty, .assignedDifficulty = s.assigned, .timestampMs = s.time, .isBlock = s.block };
+            o.* = .{ .userAgent = try a.dupe(u8, s.identity.agent.text()), .extranonce1 = try a.dupe(u8, s.identity.ex1.text()), .hash = try btc.display(a, s.hash), .difficulty = s.difficulty, .assignedDifficulty = s.assigned, .timestampMs = s.time, .isBlock = s.block };
         }
         return out;
     }
@@ -196,7 +211,7 @@ pub const Metrics = struct {
         const out = try a.alloc(BlockDto, m.blocks_list.items.len);
         for (out, 0..) |*o, i| {
             const b = &m.blocks_list.items[out.len - 1 - i];
-            o.* = .{ .hash = try btc.display(a, b.hash), .height = b.height, .worker = try a.dupe(u8, b.worker.text()), .timestampMs = b.time, .result = try a.dupe(u8, b.result.text()), .accepted = b.accepted };
+            o.* = .{ .hash = try btc.display(a, b.hash), .height = b.height, .userAgent = try a.dupe(u8, b.identity.agent.text()), .extranonce1 = try a.dupe(u8, b.identity.ex1.text()), .timestampMs = b.time, .result = try a.dupe(u8, b.result.text()), .accepted = b.accepted };
         }
         return out;
     }
@@ -258,7 +273,7 @@ pub const Metrics = struct {
         defer rt.alloc.free(bytes);
         var saved = try std.json.parseFromSlice(Saved, rt.alloc, bytes, .{ .allocate = .alloc_always });
         defer saved.deinit();
-        if (saved.value.version != 1 or saved.value.workers.len > 4096 or saved.value.blocks.len > 4096 or saved.value.chart.len > 2880) return error.InvalidStatsSnapshot;
+        if (saved.value.version != 1 or saved.value.blocks.len > 4096 or saved.value.chart.len > 2880) return error.InvalidStatsSnapshot;
         m.total = saved.value.totals;
         for (saved.value.workers) |w| {
             try m.workers_map.put(w.id, .{ .id = w.id, .name = Label.init(w.name), .agent = Label.init(w.agent), .ex1 = Label.init(w.ex1), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff, .active = false });

@@ -18,11 +18,18 @@ class CollectionTests(unittest.TestCase):
             files = {
                 "regtest-case/result.json": '{"status":"passed"}',
                 "rpc-readiness-case/result.json": '{"status":"passed"}',
+                "proxy-auth-case/result.json": '{"status":"passed"}',
                 "fanout-latest.json": '{"status":"passed"}',
+                "stratum-io-case/result.json": '{"status":"passed"}',
+                "logging-case/result.json": '{"status":"passed"}',
+                "docker-runtime-case/result.json": '{"status":"passed"}',
+                "extranonce-case/result.json": '{"status":"passed"}',
+                "state-compat-case/result.json": '{"status":"passed"}',
                 "config-conversion-case.json": '{"status":"passed"}',
                 "ci-logs/unit.log": "public CI test log",
                 "regtest-case/config.local.json": "PRIVATE_CREDENTIALS",
                 "rpc-readiness-case/pool/config.local.json": "PRIVATE_CREDENTIALS",
+                "proxy-auth-case/invalid-origin-0.local.json": "PRIVATE_CREDENTIALS",
                 "regtest-case/data/stats.json": "PRIVATE_STATE",
                 "regtest-case/bitcoin/regtest/wallets/wallet.dat": "PRIVATE_WALLET",
                 "dev-latest.json": "PRIVATE_SESSION",
@@ -39,10 +46,10 @@ class CollectionTests(unittest.TestCase):
                 destination = root / "artifacts/ci-evidence"
                 ci.collect(destination)
                 manifest = json.loads((destination / "manifest.json").read_text())
-                self.assertEqual(len(manifest["files"]), 5)
+                self.assertEqual(len(manifest["files"]), 11)
                 self.assertFalse(any("PRIVATE_" in path.read_text() for path in destination.rglob("*") if path.is_file()))
                 ci.collect(destination)
-                self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 5)
+                self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 11)
             finally:
                 ci.ROOT = old_root
 

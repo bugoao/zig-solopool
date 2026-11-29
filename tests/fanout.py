@@ -69,7 +69,7 @@ class TimedMiner(Miner):
 
 
 def run(args):
-    assert args.seconds >= 15 and 2 <= args.miners <= 256 and 2 <= args.slow <= 32 and 1 <= args.rate <= 20
+    assert args.seconds >= 15 and args.miners >= 2 and args.slow >= 2 and 1 <= args.rate <= 20
     evidence = Evidence("fanout", args.pool, {"seconds": args.seconds, "healthy_miners": args.miners,
                         "slow_miners": args.slow, "requested_template_events_per_second": args.rate})
     core = pool = proxy = publisher = None
@@ -93,7 +93,7 @@ def run(args):
         config = core.config()
         config["log_level"] = "info"
         config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", zmq_block_urls=[publisher.url])
-        config["stratum"].update(max_connections=args.miners + args.slow + 8, idle_timeout_secs=0,
+        config["stratum"].update(idle_timeout_secs=0,
             send_queue_capacity=64, write_timeout_secs=1, clean_broadcast_timeout_ms=1000)
         config["difficulty"].update(retarget_share_burst=65535, retarget_time_secs=3600)
         config["runtime"] = {"keep_old_jobs": 32, "max_retired_jobs": 32, "stats_interval_secs": 3600}

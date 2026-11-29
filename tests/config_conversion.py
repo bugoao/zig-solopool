@@ -56,6 +56,19 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(config["stratum"]["extranonce1_size"], 8)
         self.assertIsNone(config["bitcoind"]["p2p_fast_peer"])
 
+    def test_public_origin_conversion_and_native_validation(self):
+        source = self.source("origin.json", json.dumps(self.environment(API_PUBLIC_ORIGIN="https://pool.example:8443")))
+        result, output = self.invoke(source, None, "--payout", PAYOUT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(output.read_text())["api"]["public_origin"], "https://pool.example:8443")
+        config, _ = converter.convert(self.environment(API_PUBLIC_ORIGIN=""), PAYOUT)
+        self.assertIsNone(config["api"]["public_origin"])
+        source = self.source("invalid-origin.json", json.dumps(self.environment(API_PUBLIC_ORIGIN="https://pool.example/path")))
+        result, output = self.invoke(source, self.directory / "invalid-output.json", "--payout", PAYOUT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(output.exists())
+        self.assertIn("native validation", result.stderr)
+
     def test_nested_json_arrays_boolean_and_unknown_names(self):
         source = self.source("nested.json", json.dumps({
             "log_level": "Information", "coinbase": {"address": PAYOUT},
@@ -87,6 +100,18 @@ class ConversionTests(unittest.TestCase):
         self.assertIsNone(config["bitcoind"]["p2p_fast_peer"])
         self.assertIsNone(config["api"]["p2p_fast_peer_uuid"])
         self.assertIn("BITCOIN_P2P_FAST_PEERS", ignored)
+
+    def test_obsolete_connection_limit_is_removed_during_migration(self):
+        source = self.source("connection-limit.json", json.dumps({
+            "coinbase": {"address": PAYOUT},
+            "bitcoind": {"rpc_user": "user", "rpc_password": "password"},
+            "stratum": {"extranonce1_size": 1, "max_connections": 1000000}}))
+        result, output = self.invoke(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(output.read_text(encoding="utf-8"))
+        self.assertNotIn("max_connections", config["stratum"])
+        self.assertEqual(config["stratum"]["extranonce1_size"], 1)
+        self.assertIn("stratum.max_connections", result.stderr)
 
     def test_ipv6_rpc_port_and_explicit_port_precedence(self):
         config, _ = converter.convert(self.environment(BITCOIN_RPC_URL="http://[::1]", BITCOIN_RPC_PORT="18443"), PAYOUT)

@@ -141,7 +141,7 @@ pub const Manager = struct {
         // One authoritative rename commits settings, membership and history.
         // A failed export mirror must not roll back an already committed state.
         try rt.atomicFile(m.path, bytes);
-        rt.atomicFile(m.mirror, mirror) catch |err| rt.log("peer_mirror_save_failed", .{ .reason = @errorName(err) });
+        rt.atomicFile(m.mirror, mirror) catch |err| rt.warn("peer mirror save failed", .{ .reason = @errorName(err) });
         m.dirty = false;
         m.healthy.store(true, .release);
     }
@@ -231,6 +231,7 @@ pub const Manager = struct {
             const endpoint = try p2p.Endpoint.parse(text, try m.config.chain());
             defer endpoint.deinit();
             (try m.record(endpoint.text)).configured = true;
+            if (m.config.p2p.enabled) rt.log("p2p fast configured peer enabled", .{ .peer = endpoint.text });
         }
         try m.tickLocked();
         try m.saveLocked();
@@ -256,7 +257,7 @@ pub const Manager = struct {
         m.gate.lock();
         defer m.gate.unlock();
         for (m.live.items) |p| p.join();
-        m.saveLocked() catch |err| rt.log("peer_state_save_failed", .{ .reason = @errorName(err) });
+        m.saveLocked() catch |err| rt.warn("peer state save failed", .{ .reason = @errorName(err) });
     }
     pub fn snapshots(m: *Manager, a: std.mem.Allocator) ![]p2p.Snapshot {
         m.gate.lock();
