@@ -164,33 +164,28 @@ pub fn hostName(host: []const u8) std.Io.net.HostName.ValidateError!std.Io.net.H
     return .{ .bytes = host };
 }
 pub fn connect(host: []const u8, port: u16, ms: i64) !Stream {
-    if (@import("builtin").os.tag == .windows) {
-        const Result = union(enum) { stream: anyerror!Stream, expired: void };
-        var buffer: [2]Result = undefined;
-        var select: std.Io.Select(Result) = .init(io, &buffer);
-        defer {
-            while (select.cancel()) |result| {
-                switch (result) {
-                    .stream => |s| {
-                        if (s) |opened| close(opened) else |_| {}
-                    },
-                    .expired => {},
-                }
-            }
-        }
-        try select.concurrent(.stream, connectOne, .{ host, port });
-        try select.concurrent(.expired, timer, .{ms});
-        return switch (try select.await()) {
-            .stream => |s| s,
-            .expired => error.Timeout,
-        };
-    }
+    if (@import("builtin").os.tag == .windows) return connectBounded(host, port, ms);
     // Zig 0.17.1's Threaded POSIX backend panics when ConnectOptions.timeout
     // is non-none. Leave the connect itself blocking on POSIX; all subsequent
     // handshake and stream I/O still use their explicit deadlines.
-    const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
-    if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
-    return (try hostName(host)).connect(io, port, options);
+    return connectOne(host, port);
+}
+pub fn connectBounded(host: []const u8, port: u16, ms: i64) !Stream {
+    const Result = union(enum) { stream: anyerror!Stream, expired: void };
+    var buffer: [2]Result = undefined;
+    var select: std.Io.Select(Result) = .init(io, &buffer);
+    defer while (select.cancel()) |result| {
+        switch (result) {
+            .stream => |s| if (s) |opened| close(opened) else |_| {},
+            .expired => {},
+        }
+    };
+    try select.concurrent(.stream, connectOne, .{ host, port });
+    try select.concurrent(.expired, timer, .{ms});
+    return switch (try select.await()) {
+        .stream => |s| s,
+        .expired => error.Timeout,
+    };
 }
 fn connectOne(host: []const u8, port: u16) anyerror!Stream {
     const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };

@@ -4,14 +4,14 @@ Web 页面和 `/api/` 应在同一个外部 Origin 下提供服务。Origin 是�
 
 ## 矿池配置
 
-为管理入口显式设置浏览器实际访问的 Origin：
+默认不需要手动配置公网 Origin。管理登录页会提供独立的页面令牌，浏览器在登录时自动携带；认证后修改设置使用会话对应的 CSRF 令牌。因此代理使用 `$host` 丢弃公网端口，或把 Host 改为后端地址时，仍可正常登录及管理：
 
 ```json
 {
   "api": {
     "listen_addr": "127.0.0.1",
     "listen_port": 7152,
-    "public_origin": "https://pool.example.com",
+    "public_origin": null,
     "p2p_fast_peer_uuid": "REPLACE_WITH_YOUR_MANAGEMENT_UUID"
   }
 }
@@ -19,7 +19,9 @@ Web 页面和 `/api/` 应在同一个外部 Origin 下提供服务。Origin 是�
 
 将片段合并到私有配置并填写真实值。代理运行在另一容器或主机时，监听地址应改为代理可达的地址，并限制后端访问范围。
 
-`public_origin` 配置后，登录及管理修改请求必须来自该 Origin，代理可以改写后端 Host。保持 `null` 时，系统按浏览器 Origin 与请求 Host 校验，代理必须保留外部 Host。系统不会把任意 `Forwarded` 或 `X-Forwarded-Host` 当作可信来源。
+`public_origin` 保持 `null` 或省略即可自动兼容。登录令牌不授予管理权限；仍需输入正确 UUID，修改操作仍需有效会话及其 CSRF 令牌。缺少页面令牌的直接登录请求仍须通过 Origin 与 Host 校验。登录及修改请求必须包含有效的 HTTP(S) Origin，并拒绝标记为跨站的请求；系统不隐式信任 `Forwarded` 或 `X-Forwarded-Host`。
+
+如需把管理入口严格限制到一个公网 Origin，可选填 `public_origin`，例如 `https://pool.example.com:8443`。此时协议、域名和端口都必须匹配，页面令牌不会绕过该限制。升级后重新打开管理登录页以加载新的登录令牌。
 
 ## Nginx 示例
 
@@ -36,7 +38,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:7152;
         proxy_http_version 1.1;
-        proxy_set_header Host $http_host;
+        proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -45,7 +47,7 @@ server {
 }
 ```
 
-保留浏览器发送的 `Origin`，不要用固定值覆盖它来绕过校验。外部使用非默认端口时，`public_origin` 和转发的 Host 都应保留端口。这里代理整个站点；前端使用根路径 API，不将站点挂载到 `/pool/` 等路径前缀。
+保留浏览器发送的 `Origin`、`X-P2P-CSRF-Token` 和 Cookie。`$host` 与保留完整端口的 `$http_host` 均可用于管理页面；如果显式填写 `public_origin`，其中必须包含实际使用的非默认公网端口。这里代理整个站点；前端使用根路径 API，不将站点挂载到 `/pool/` 等路径前缀。
 
 代理应传递 `Set-Cookie`，浏览器后续请求应携带 `p2p_session`。HTTPS 登录返回的 cookie 包含 `Secure`、`HttpOnly` 和 `SameSite=Strict`。不要缓存管理页、认证接口或 API 响应；管理页内含当前会话的 CSRF 令牌。
 
@@ -55,7 +57,7 @@ server {
 
 | HTTP 状态 / 错误码 | 含义与处理 |
 | --- | --- |
-| 403 / `origin_mismatch` | 外部 Origin 与配置或 Host 不匹配，或请求被标记为跨站；检查协议、域名、端口和代理路由 |
+| 403 / `origin_mismatch` | Origin 缺失或无效、请求被标记为跨站、显式 `public_origin` 不匹配，或 Host 改写且登录页面令牌缺失；重新打开登录页并检查请求头转发 |
 | 401 / `Invalid UUID` | 请求来源通过，但 UUID 不匹配；核对服务实际加载的私有配置 |
 | 429 / `login_rate_limited` | 一分钟内已达到 10 次登录尝试；遵循 `Retry-After` 后重试 |
 | 401 / `Authentication required` | 会话缺失或过期；检查 cookie 转发并重新登录 |
@@ -63,4 +65,4 @@ server {
 
 如果现有版本显示笼统的 `Authentication unavailable`，先检查代理是否把 Host 改为后端地址，并等待登录限流窗口结束。升级后可通过错误码区分来源不匹配和登录限流。
 
-对应回归为 `tests/proxy_auth.py`：实际 HTTP 代理改写后端 Host，覆盖 HTTPS 卸载时的会话 cookie、节点查询、管理修改、错误 Origin、CSRF 和限流。复现命令见[测试指南](../docs/VALIDATION.md)。
+对应回归为 `tests/proxy_auth.py`：实际 HTTP 代理保留 Host、模拟 `$host` 去掉端口，以及改写后端 Host；覆盖无公网 Origin 配置时的登录及管理、HTTPS cookie、页面令牌权限隔离、显式 Origin 限制、CSRF 和限流。`tests/browser.cjs` 还通过真实浏览器检查去端口与改写 Host 的完整登录流程。复现命令见[测试指南](../docs/VALIDATION.md)。

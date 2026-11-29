@@ -757,7 +757,7 @@
             const heading = document.createElement("div");
             heading.className = "row hint";
             const peer = document.createElement("span");
-            peer.textContent = "Peer " + event.peerId;
+            peer.textContent = event.peer || "Peer " + event.peerId;
             const received = document.createElement("time");
             received.dateTime = new Date(event.timestampMs).toISOString();
             received.textContent = time(event.timestampMs);

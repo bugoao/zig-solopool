@@ -18,7 +18,7 @@
 
 用户名仅保留为内部标签和兼容查询条件。公开矿工、share 和区块记录通过 `userAgent` 与 `extranonce1` 识别连接，不返回 `name`、`worker` 或内部 `sessionId`，避免用户名中包含的地址进入公开页面。
 
-日志写入 stderr，格式为 `UTC时间戳  INFO 事件 key=value`，时间保留六位小数。INFO 记录启动、新区块、模板更新、P2P/ZMQ 连接及矿机连接、订阅和断开；VarDiff 作业重发与传输细节使用 DEBUG。`job_id` 和 `nbits` 使用十六进制，`reward` 的单位是 sat，`en1` 与 Stratum 下发值一致；P2P 和 ZMQ 的区块哈希均采用 Core RPC 的显示顺序。
+日志写入 stderr，时间为 UTC，精确到微秒。INFO 记录启动、新区块、模板更新、P2P 管理启动与恢复、ZMQ 连接和矿机生命周期。逐节点的 P2P 建连、握手、失败重试及扫描细节使用 DEBUG。存在预期监听节点时，全部离线持续 30 秒输出一次 WARN，恢复连接后输出一次 INFO。`job_id` 和 `nbits` 使用十六进制，`reward` 以 sat 为单位，`en1` 与 Stratum 下发值一致。P2P 和 ZMQ 的区块哈希采用 Core RPC 的显示顺序。
 
 ## Bitcoin Core 连接
 
@@ -92,15 +92,25 @@ Stratum 由一个接入线程和一个共享非阻塞 I/O 线程处理连接，�
 | `api` 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 是否启动 HTTP 服务 |
-| `public_origin` | `null` | 反代外部 Origin，例如 `https://pool.example.com`；不包含路径或尾部 `/` |
+| `public_origin` | `null` | 可选的严格管理 Origin；默认凭页面令牌自动兼容反代。填写时不包含路径或尾部 `/` |
 | `listen_addr`、`listen_port` | `127.0.0.1`、`7152` | Web 与 API 共用的监听设置 |
 | `p2p_fast_peer_uuid` | `null` | 管理登录 UUID；`null` 关闭管理入口 |
 
-PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访问 `/p2p-fast-peers`，在表单中登录；UUID 不写入 URL。页面处理会话及修改请求的 CSRF 令牌。反代改写 Host 时应配置 `public_origin`；未配置时需保留外部 Host。系统不隐式信任转发头，详见[反向代理配置](../deploy/REVERSE-PROXY.md)。
+PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访问 `/p2p-fast-peers`，在表单中登录；UUID 不写入 URL。页面自动携带独立登录令牌，认证后的修改请求携带会话 CSRF 令牌；默认兼容代理的 `$host`、`$http_host` 及后端 Host 改写，无需配置 `public_origin`。如显式填写该字段，协议、域名和端口仍须严格匹配。系统不隐式信任转发头，详见[反向代理配置](../deploy/REVERSE-PROXY.md)。
 
 公开查询包括 `/api/config`、`/api/stats`、`/api/workers`、`/api/shares`、`/api/blocks`、`/api/info/chart` 和 `/api/p2p/activity`。兼容查询还包括 `/api/pool`、`/api/network`、`/api/info` 及固定收款地址范围内的 `/api/client/:address/...`。
 
-登录后的节点管理接口位于 `/api/p2p-fast/`，包括 `authenticate`、`peers`、`peers/import`、`peers/export`、`peers/probe`、`auto`、`auto/blacklist` 和 `activity`。公开动态使用匿名 Peer ID，真实地址仅由认证后的管理查询返回。
+公开 `/api/p2p/activity` 的 `peer` 字段仅包含可判定为公网的数字 IPv4 或 IPv6 地址和端口。对域名和非公网地址，该字段返回 `null`，页面显示匿名 `peerId`。判断基于地址字面值。认证后的列表、详情和播报包含完整端点。
+
+管理接口使用 `/api/p2p-fast/` 前缀。原有 `peers`、`peers/export`、`peers/probe`、`auto` 和 `activity` 可单独查询或操作，管理页面使用以下接口。
+
+| 接口 | 返回或行为 |
+| --- | --- |
+| `GET overview` | 同时返回 `peers`、`auto` 和最近 64 条 `activity` |
+| `GET auto/candidates`、`GET auto/blacklist` | 搜索和分页，返回 `items`、`total`。参数为 `q`、`offset`、`limit`，默认每页 50 条，上限 100 条 |
+| `POST auto/discovery` | 请求发现并返回 202 和扫描状态，自动发现关闭时返回 409 |
+| `DELETE auto/blacklist?peer=地址` | 解除单条并返回 `removed`。省略查询参数时清空并返回自动发现状态 |
+| `POST peers/import?summary=1` | 返回 `added`、`skippedDuplicate`、`skippedExisting` 和 `skippedBlocked`。默认响应为节点数组 |
 
 ## P2P 策略
 
@@ -108,16 +118,31 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | --- | --- | --- |
 | `enabled`、`auto_enabled` | `true`、`true` | P2P 与自动发现开关 |
 | `target_peers` | `30` | 自动连接目标，1–128 |
-| `inactive_hours` | `24` | 自动节点失活窗口，1–168 小时 |
-| `fixed_inactive_hours` | `24` | 固定节点失活窗口，1–168 小时 |
+| `inactive_hours` | `24` | 自动节点无快速新区块记录时限，1–168 小时 |
+| `fixed_inactive_hours` | `24` | 固定节点无快速新区块记录时限，1–168 小时 |
 | `enable_ipv6` | `false` | 自动候选的 IPv6 开关 |
-| `discovery_seeds` | `[]` | 自定义发现种子 |
+| `discovery_seeds` | `[]` | 可选的自定义发现入口；主网为空时使用内置种子，无需手动填写 |
 | `allow_regtest_fast` | `true` | 在 regtest 中启用快速作业 |
 | `regtest_discovery` | `false` | 隔离回环发现测试开关 |
 
 自动发现要求 P2P 已启用、配置管理 UUID，并处于 mainnet，或显式开启隔离 regtest 发现。关闭自动发现后，仍可使用明确配置或管理添加的节点。
 
 启用 `regtest_discovery` 必须使用 `regtest`，且 `discovery_seeds` 非空并全部为数字回环 IP；该模式的候选也限制为回环 IP，不使用公网发现。
+
+主网通过独立的 `getaddr` 连接轮询种子、已管理节点及缓存候选。单条消息最多接收 1000 个地址，候选缓存最多 4096 条。启用发现时立即唤醒工作线程，扫描每 20 秒最多启动一次，重复的手动请求合并。页面显示排队、扫描、完成时间、候选新增数量和最近错误。关闭自动发现会取消进行中的扫描。
+
+“导入 JSON”读取“导出 JSON”生成的节点字符串数组，例如 `["node.example.com:8333", "[2606:4700::1111]:8333"]`，也兼容两个参考项目的同类导出。导入增量合并固定列表，跳过已有固定/配置节点、文件内重复地址及黑名单节点；不删除文件中缺少的已有节点，也不重置其固定时间或快速记录。最多保留 128 个固定节点，合并后超限或任一地址无效时整批失败。
+
+节点表支持地址搜索、来源与状态筛选，以及按 TCP 延迟、快速记录排名、快速新区块数、首次连接或状态排序。首次握手后执行五次 TCP 探测，管理员也可手动探测。页面分别显示最近 P2P 建连耗时、探测最低值和成功次数。自动及手动探测共享四个并行名额，每次建连最多等待三秒。同一节点已有探测时返回 409，达到并行上限时返回 429。TCP 建连和重试次数仅统计 P2P 会话。
+
+黑名单规则：
+
+- 手动“删除并拉黑”立即断开并加入黑名单。
+- 固定或自动节点的失败重试窗口达到 1 分钟且仍未连接时，移除并拉黑；不足 1 分钟的短暂连接不重置窗口，稳定连接至少 1 分钟后再断开才开始新的窗口。
+- 自动节点从选择时间与最近快速记录的较晚时间起，超过 `inactiveHours` 无新记录时拉黑；获胜后可晋升为固定节点。
+- 固定节点从固定时间与最近快速记录的较晚时间起，超过 `fixedInactiveHours` 无新记录时拉黑。
+- 配置文件中的 `bitcoind.p2p_fast_peer` 不受上述自动淘汰规则影响，也不能通过页面删除。降低自动节点目标或关闭自动 IPv6 不会因此拉黑节点。
+- 黑名单随状态持久化并保存原因和时间，最多 4096 条，超出时淘汰最早条目。支持单条解除、手动添加节点时解除和确认后清空。
 
 ## 运行数据与预算
 
@@ -132,7 +157,7 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `max_pending_blocks` | `256` | 待提交区块预算 |
 | `stats_interval_secs` | `30` | 统计采样与保存间隔 |
 
-保留整个数据目录，而不只是 `stats.json`。其中还包含 `p2p-fast-auto.json`、`p2p-fast-peers.json`、`pending-blocks/`、`failed-blocks/` 等状态。服务停止并完成落盘后进行一致性备份。
+服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。升级时自动读取 v1 节点状态及旧固定列表镜像，随后写为 v2。已存在的黑名单保留地址，原因和时间标为未知。如需回退到仅支持 v1 的版本，恢复升级前的数据备份。
 
 ## 配置转换
 

@@ -181,6 +181,7 @@ fn addressesInScope(a: std.mem.Allocator, cmd: []const u8, payload: []const u8, 
     return list.toOwnedSlice();
 }
 
+pub const retry_limit_ms: i64 = 60000;
 pub const Snapshot = struct {
     peer: []const u8,
     peerId: []const u8,
@@ -190,7 +191,11 @@ pub const Snapshot = struct {
     isActive: bool,
     state: []const u8,
     tcpPingMs: ?f64,
+    connectionLatencyMs: ?f64,
     pingSamples: u32,
+    probeError: []const u8,
+    lastProbeMs: i64,
+    probing: bool,
     fastBlockCount: u64,
     connectionCount: u64,
     reconnectCount: u64,
@@ -209,6 +214,8 @@ pub const Peer = struct {
     engine: *Engine,
     mutex: rt.Mutex = .{},
     stopped: std.atomic.Value(bool) = .init(false),
+    finished: std.atomic.Value(bool) = .init(false),
+    instance: u64 = 0,
     stream: ?rt.Stream = null,
     thread: ?std.Thread = null,
     configured: bool = false,
@@ -217,6 +224,15 @@ pub const Peer = struct {
     state: Label = Label.init("idle"),
     last_error: Label = .{},
     latency: ?f64 = null,
+    connection_latency: ?f64 = null,
+    ping_samples: u32 = 0,
+    probe_error: Label = .{},
+    probe_attempted: bool = false,
+    last_probe: i64 = 0,
+    probing: bool = false,
+    attempts: u64 = 0,
+    retry_started_mono: i64 = 0,
+    ready_since_mono: i64 = 0,
     connections: u64 = 0,
     wins: u64 = 0,
     last_win: i64 = 0,
@@ -251,18 +267,60 @@ pub const Peer = struct {
     fn stateChange(p: *Peer, state: []const u8, err: []const u8) void {
         p.mutex.lock();
         defer p.mutex.unlock();
+        const now = rt.mono();
+        if (std.mem.eql(u8, state, "connecting")) {
+            p.attempts += 1;
+            if (p.retry_started_mono == 0) p.retry_started_mono = now;
+        }
+        if (std.mem.eql(u8, state, "ready")) {
+            p.ready_since_mono = now;
+            p.connected_since = rt.now();
+        } else if (std.mem.eql(u8, p.state.text(), "ready")) {
+            if (p.ready_since_mono > 0 and now - p.ready_since_mono >= retry_limit_ms) p.retry_started_mono = now;
+            p.ready_since_mono = 0;
+        }
         p.state = Label.init(state);
         p.last_error = Label.init(err);
+    }
+    pub fn retryExpired(p: *Peer, now: i64) bool {
+        p.mutex.lock();
+        defer p.mutex.unlock();
+        return !p.configured and !std.mem.eql(u8, p.state.text(), "ready") and p.retry_started_mono > 0 and now - p.retry_started_mono >= retry_limit_ms;
     }
     pub fn snapshot(p: *Peer, a: std.mem.Allocator) !Snapshot {
         p.mutex.lock();
         defer p.mutex.unlock();
-        return .{ .peer = try a.dupe(u8, p.endpoint.text), .peerId = try p.engine.activity.peerId(a, p.endpoint.text), .isManaged = p.fixed, .isConfigured = p.configured, .isAuto = p.automatic, .isActive = std.mem.eql(u8, p.state.text(), "ready"), .state = try a.dupe(u8, p.state.text()), .tcpPingMs = p.latency, .pingSamples = if (p.latency != null) 1 else 0, .fastBlockCount = p.wins, .connectionCount = p.connections, .reconnectCount = p.connections -| 1, .firstConnectedMs = p.first_connected, .connectedSinceMs = p.connected_since, .lastConnectedMs = p.last_connected, .lastError = try a.dupe(u8, p.last_error.text()), .lastFastBlockMs = p.last_win, .autoSelectedMs = p.selected_ms, .fixedSinceMs = p.fixed_since };
+        return .{
+            .peer = try a.dupe(u8, p.endpoint.text),
+            .peerId = try p.engine.activity.peerId(a, p.endpoint.text),
+            .isManaged = p.fixed,
+            .isConfigured = p.configured,
+            .isAuto = p.automatic,
+            .isActive = std.mem.eql(u8, p.state.text(), "ready"),
+            .state = try a.dupe(u8, p.state.text()),
+            .tcpPingMs = if (p.last_probe == 0) p.connection_latency else p.latency,
+            .connectionLatencyMs = p.connection_latency,
+            .pingSamples = p.ping_samples,
+            .probeError = try a.dupe(u8, p.probe_error.text()),
+            .lastProbeMs = p.last_probe,
+            .probing = p.probing,
+            .fastBlockCount = p.wins,
+            .connectionCount = p.connections,
+            .reconnectCount = p.attempts -| 1,
+            .firstConnectedMs = p.first_connected,
+            .connectedSinceMs = p.connected_since,
+            .lastConnectedMs = p.last_connected,
+            .lastError = try a.dupe(u8, p.last_error.text()),
+            .lastFastBlockMs = p.last_win,
+            .autoSelectedMs = p.selected_ms,
+            .fixedSinceMs = p.fixed_since,
+        };
     }
     fn run(p: *Peer) void {
+        defer p.finished.store(true, .release);
         while (!p.stopped.load(.acquire) and !rt.stopping.load(.acquire)) {
             p.stateChange("connecting", "");
-            rt.log("p2p fast peer connecting", .{ .peer = p.endpoint.text });
+            rt.debugLog("p2p fast peer connecting", .{ .peer = p.endpoint.text });
             p.session(false, null) catch |err| {
                 p.stateChange("failed", @errorName(err));
                 rt.debugLog("p2p session failed", .{ .peer = p.endpoint.text, .reason = @errorName(err) });
@@ -324,7 +382,14 @@ pub const Peer = struct {
     }
     fn session(p: *Peer, discovery: bool, found: ?*rt.List(Candidate)) !void {
         const started = rt.mono();
-        const stream = try rt.connect(p.endpoint.host, p.endpoint.port, 5000);
+        const tcp_started = std.Io.Timestamp.now(rt.io, .awake).nanoseconds;
+        const stream = try rt.connectBounded(p.endpoint.host, p.endpoint.port, 5000);
+        p.mutex.lock();
+        if (p.stopped.load(.acquire) or rt.stopping.load(.acquire)) {
+            p.mutex.unlock();
+            rt.close(stream);
+            return error.Canceled;
+        }
         defer {
             p.mutex.lock();
             p.stream = null;
@@ -332,13 +397,13 @@ pub const Peer = struct {
             p.mutex.unlock();
             rt.close(stream);
         }
-        p.mutex.lock();
         p.stream = stream;
-        p.latency = @floatFromInt(rt.mono() - started);
+        const elapsed: f64 = @floatFromInt(std.Io.Timestamp.now(rt.io, .awake).nanoseconds - tcp_started);
+        p.connection_latency = elapsed / 1_000_000.0;
         p.connections += 1;
-        p.last_connected = rt.now();
-        p.connected_since = rt.now();
-        if (p.first_connected == 0) p.first_connected = rt.now();
+        const connected = rt.now();
+        p.last_connected = connected;
+        if (p.first_connected == 0) p.first_connected = connected;
         p.mutex.unlock();
         try p.version(stream);
         var buffer = rt.List(u8).init(rt.alloc);
@@ -349,9 +414,14 @@ pub const Peer = struct {
         var ready = false;
         var last_request: i64 = 0;
         var headers_pending = false;
+        var discovery_messages: usize = 0;
         p.header_locator = null;
         while (!p.stopped.load(.acquire) and !rt.stopping.load(.acquire)) {
-            if ((!ready and rt.mono() - started > 15000) or (discovery and rt.mono() - started > 10000)) return error.P2pHandshakeTimeout;
+            if (!ready and rt.mono() - started > 15000) return error.P2pHandshakeTimeout;
+            if (discovery and rt.mono() - started > 10000) {
+                if (ready and found.?.items.len > 0) return;
+                return error.P2pHandshakeTimeout;
+            }
             if (headers_pending and rt.mono() - last_request >= 200) {
                 try p.requestHeaders(stream);
                 last_request = rt.mono();
@@ -373,6 +443,10 @@ pub const Peer = struct {
                 if (buffer.items.len - offset < 24 + @as(usize, length)) break;
                 const payload = buffer.items[offset + 24 ..][0..length];
                 if (!checksumValid(head, payload)) return error.P2pChecksumMismatch;
+                if (discovery) {
+                    discovery_messages += 1;
+                    if (discovery_messages > 64) return error.TooManyDiscoveryMessages;
+                }
                 if (std.mem.eql(u8, cmd, "version")) {
                     if (got_version or payload.len < 85 or std.mem.readInt(i32, payload[0..4], .little) < 70015) return error.InvalidPeerVersion;
                     got_version = true;
@@ -383,7 +457,6 @@ pub const Peer = struct {
                 } else if (std.mem.eql(u8, cmd, "verack")) {
                     if (!got_version or ready or payload.len != 0) return error.InvalidHandshake;
                     ready = true;
-                    p.stateChange("ready", "");
                     if (discovery) {
                         try p.send(stream, "getaddr", "");
                     } else {
@@ -394,7 +467,8 @@ pub const Peer = struct {
                         try p.send(stream, "sendcmpct", &compact);
                         try p.requestHeaders(stream);
                         last_request = rt.mono();
-                        rt.log("p2p fast peer ready", .{ .peer = p.endpoint.text, .start_height = start_height });
+                        p.stateChange("ready", "");
+                        rt.debugLog("p2p fast peer ready", .{ .peer = p.endpoint.text, .start_height = start_height });
                     }
                 } else if (std.mem.eql(u8, cmd, "ping")) {
                     if (payload.len != 8) return error.InvalidPing;
@@ -402,8 +476,18 @@ pub const Peer = struct {
                 } else if (ready and discovery and (std.mem.eql(u8, cmd, "addr") or std.mem.eql(u8, cmd, "addrv2"))) {
                     const candidates = try addressesInScope(rt.alloc, cmd, payload, rt.now(), p.local_discovery and p.network == .regtest);
                     defer rt.alloc.free(candidates);
-                    try found.?.appendSlice(candidates);
-                    return;
+                    for (candidates) |candidate| {
+                        var duplicate = false;
+                        for (found.?.items) |old| if (std.mem.eql(u8, old.peer.text(), candidate.peer.text())) {
+                            duplicate = true;
+                            break;
+                        };
+                        if (!duplicate and found.?.items.len < 1000) try found.?.append(candidate);
+                    }
+                    // A single address can be the peer's self announcement,
+                    // preceding its full getaddr response on the same socket.
+                    var count: btc.Cursor = .{ .bytes = payload };
+                    if (try count.compact() != 1 or found.?.items.len >= 1000) return;
                 } else if (ready and !discovery and std.mem.eql(u8, cmd, "headers")) {
                     try p.headers(payload);
                 } else if (ready and !discovery and std.mem.eql(u8, cmd, "cmpctblock")) {
@@ -433,6 +517,7 @@ pub const Peer = struct {
         for (items) |h| try p.announce(h);
     }
     fn announce(p: *Peer, h: [80]u8) !void {
+        if (p.stopped.load(.acquire) or rt.stopping.load(.acquire)) return;
         if (try p.engine.fastHeader(h, p.endpoint.text)) {
             p.mutex.lock();
             p.wins += 1;
@@ -517,4 +602,29 @@ test "discovery rejects malformed tails and filters private addresses" {
     defer a.free(filtered);
     try std.testing.expectEqual(@as(usize, 0), filtered.len);
     try std.testing.expectError(error.Truncated, addresses(a, "addr", bytes[0..30], 1795889000000));
+}
+
+test "peer retry window survives brief sessions and resets after a stable minute" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var engine: Engine = undefined;
+    var peer = Peer.init(try Endpoint.parse("8.8.8.8:8333", .mainnet), .mainnet, &engine);
+    defer peer.deinit();
+    const now = rt.mono();
+    peer.retry_started_mono = now - retry_limit_ms - 100;
+    peer.ready_since_mono = now - 100;
+    peer.state = Label.init("ready");
+    try std.testing.expect(!peer.retryExpired(now));
+    peer.stateChange("failed", "EndOfStream");
+    try std.testing.expect(peer.retryExpired(rt.mono()));
+    peer.configured = true;
+    try std.testing.expect(!peer.retryExpired(rt.mono()));
+    peer.configured = false;
+    peer.state = Label.init("ready");
+    peer.ready_since_mono = rt.mono() - retry_limit_ms - 100;
+    peer.stateChange("failed", "EndOfStream");
+    try std.testing.expect(!peer.retryExpired(rt.mono()));
+    peer.stateChange("connecting", "");
+    peer.stateChange("connecting", "");
+    try std.testing.expectEqual(@as(u64, 2), peer.attempts);
 }

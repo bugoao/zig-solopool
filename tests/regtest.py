@@ -281,7 +281,7 @@ def run(args):
             assert "Stratum 端点" not in dashboard_html and 'id="endpoint"' not in dashboard_html
             assert "P2P 新区块动态" in dashboard_html and 'id="management-link"' in dashboard_html
         activity = public("/api/p2p/activity")
-        assert "127.0.0.1" not in json.dumps(activity)
+        assert all(event["peer"] is None for event in activity["events"])
         checked("dashboard_privacy_and_p2p_activity_entry")
         try:
             urllib.request.urlopen(base + "/api/p2p-fast/peers", timeout=10)
@@ -463,7 +463,7 @@ def run(args):
         private_events = manage("activity")
         assert any(e["hash"] == announced_hash and e["peer"] == f"127.0.0.1:{p2p_port}" for e in private_events)
         assert "127.0.0.1" not in json.dumps(public("/api/p2p/activity"))
-        checked("real_p2p_new_block_activity_with_private_peer_addresses", {"hash": announced_hash, "peerId": event["peerId"], "height": event["height"]})
+        checked("real_p2p_new_block_activity_redacts_loopback_endpoint", {"hash": announced_hash, "peerId": event["peerId"], "height": event["height"]})
         notifications = until(lambda: public("/api/stats")["zmqNotifications"], description="real Core hashblock notification")
         checked("real_core_zmtp_hashblock_notification", {"notifications": notifications})
         fake_peer = LocalPeer()

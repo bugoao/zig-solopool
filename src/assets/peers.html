@@ -14,7 +14,7 @@
       p { color:var(--muted); margin:5px 0 20px; } .hint,.muted { color:var(--muted); font-size:12px; }
       .card { padding:20px; background:var(--panel); border:1px solid var(--line); border-radius:12px; }
       .login { max-width:480px; margin:48px auto; } .login label { display:block; margin:12px 0 6px; }
-      input,textarea,button { font:inherit; } input,textarea { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px 10px; max-width:100%; }
+      input,textarea,select,button { font:inherit; } input,textarea,select { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px 10px; max-width:100%; }
       input[type=text],input[type=password] { width:100%; } input[type=number] { width:90px; } input[type=checkbox] { accent-color:var(--accent); }
       button { background:transparent; border:1px solid var(--line); color:var(--text); border-radius:6px; padding:8px 12px; cursor:pointer; font-size:12px; }
       button.primary { background:var(--accent); border-color:var(--accent); color:#18201b; } button:disabled { opacity:.5; cursor:default; } button:hover { border-color:var(--accent); }
@@ -22,11 +22,22 @@
       .summary { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; } .number { font-size:28px; margin-top:5px; }
       .grid { display:grid; grid-template-columns:1.2fr 1fr; gap:18px; margin:18px 0; } .formgrid { display:grid; grid-template-columns:1fr auto; gap:13px; align-items:center; }
       textarea { width:100%; height:105px; resize:vertical; display:block; margin:10px 0; } .actions { display:flex; gap:10px; margin-top:16px; flex-wrap:wrap; }
-      .tablecard { padding:0; overflow:hidden; } .tabletitle { padding:20px; display:flex; justify-content:space-between; gap:10px; } .scroll { overflow:auto; }
+      .tablecard { padding:0; overflow:hidden; } .tabletitle { padding:20px; display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; align-items:center; } .scroll { overflow:auto; }
       table { border-collapse:collapse; width:100%; white-space:nowrap; text-align:left; font-size:12px; } td,th { padding:12px 20px; border-top:1px solid var(--line); } th { font-size:11px; color:var(--muted); font-weight:400; }
       .mono { font-family:ui-monospace,Consolas,monospace; } .good { color:var(--green); } #message { padding:10px 14px; border:1px solid var(--line); border-radius:8px; margin:16px 0; display:none; overflow-wrap:anywhere; }
       footer { color:var(--muted); font-size:11px; margin-top:20px; } .empty { text-align:center; padding:35px; color:var(--muted); }
+      .sub { display:block; color:var(--muted); font-size:11px; margin-top:5px; } .rules { white-space:pre-line; line-height:1.8; } td .row { flex-wrap:nowrap; }
+      summary { cursor:pointer; } .detail-panel { margin:18px 0; overflow-wrap:anywhere; }
+      .detail-panel dl { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 18px; }
+      .detail-panel dt { color:var(--muted); } .detail-panel dd { margin:0; }
+      .lists { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; margin-top:18px; }
+      .pager { margin-top:12px; } .filters { padding:0 20px 14px; } .filters input { max-width:300px; }
+      .list { list-style:none; margin:10px 0 0; padding:0; }
+      .list li { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); }
+      .list li > span { overflow-wrap:anywhere; min-width:0; } .list button { flex:none; }
+      .warn { color:var(--red); } #data-error:not([hidden]) { margin:10px 0; }
       @media (max-width:850px) { .grid { grid-template-columns:1fr; } main { padding:22px; } .summary { grid-template-columns:repeat(2,1fr); } }
+      @media (max-width:660px) { .lists { grid-template-columns:minmax(0,1fr); } .row input[type=text] { min-width:0; } }
     </style>
   </head>
   <body>
@@ -34,7 +45,7 @@
     <main>
       <section id="login" class="card login" hidden>
         <h1>管理登录</h1>
-        <p>输入配置中的管理 UUID 以创建短期会话。</p>
+        <p id="login-status" role="status">输入配置中的管理 UUID 以创建短期会话。</p>
         <form id="loginform">
           <label for="uuid">管理 UUID</label>
           <input id="uuid" type="password" autocomplete="current-password" required minlength="36" maxlength="36" spellcheck="false" />
@@ -43,7 +54,6 @@
       </section>
       <section id="management" hidden>
         <h1>P2P 节点管理</h1>
-        <p>管理固定节点和自动发现设置。</p>
         <div class="summary">
           <div class="card"><div class="hint">固定节点</div><div class="number" id="fixed">-</div></div>
           <div class="card"><div class="hint">自动节点</div><div class="number" id="auto">-</div></div>
@@ -51,26 +61,48 @@
           <div class="card"><div class="hint">黑名单</div><div class="number" id="blacklist">-</div></div>
         </div>
         <div id="message" role="status"></div>
+        <div id="data-error" class="warn" role="status" hidden></div>
         <div class="grid">
           <section class="card">
             <h2>固定节点</h2>
             <form id="addform" class="row"><input type="text" id="peer" required placeholder="node.example.com:8333 or [IPv6]:8333" aria-label="节点地址" /><button class="primary" type="submit">添加节点</button><button id="probe" type="button">探测 TCP</button></form>
-            <p class="hint" style="margin-top:12px">手加节点会保留；自动节点获胜后可能晋升为固定节点。</p>
-            <details><summary class="hint">导入 / 导出固定列表</summary><textarea id="import" aria-label="导入节点" placeholder="每行一个节点，或 JSON 数组"></textarea><div class="row"><button id="importbutton" type="button">替换列表</button><button id="export" type="button">导出 JSON</button></div></details>
+            <p class="hint" style="margin-top:12px">固定节点按无快速记录时限淘汰。配置节点受保护。自动节点首次胜出后可晋升为固定节点。</p>
+            <details><summary class="hint">导入 / 导出固定列表</summary><p class="hint" style="margin-top:12px">支持本页及参考矿池导出的节点字符串数组 JSON。增量合并，已有固定节点、重复项及黑名单节点会跳过。</p><input id="importfile" type="file" accept=".json,application/json" hidden /><div class="row"><button id="importbutton" type="button">导入 JSON</button><button id="export" type="button">导出 JSON</button></div></details>
           </section>
           <section class="card">
             <h2>自动发现</h2>
-            <form id="settings"><div class="formgrid"><label for="enabled">启用独立发现</label><input id="enabled" type="checkbox" /><label for="target">自动节点目标</label><input id="target" type="number" min="1" max="128" required /><label for="inactive">自动节点失活时限 / 小时</label><input id="inactive" type="number" min="1" max="168" required /><label for="fixedinactive">固定节点失活时限 / 小时</label><input id="fixedinactive" type="number" min="1" max="168" required /><label for="ipv6">允许自动连接 IPv6</label><input id="ipv6" type="checkbox" /></div><div class="actions"><button class="primary">保存设置</button><button type="button" id="clear">清空黑名单</button></div></form>
+            <form id="settings"><div class="formgrid"><label for="enabled">启用独立发现</label><input id="enabled" type="checkbox" /><label for="target">自动节点目标</label><input id="target" type="number" min="1" max="128" required /><label for="inactive">自动节点无快速记录时限 / 小时</label><input id="inactive" type="number" min="1" max="168" required /><label for="fixedinactive">固定节点无快速记录时限 / 小时</label><input id="fixedinactive" type="number" min="1" max="168" required /><label for="ipv6">允许自动连接 IPv6</label><input id="ipv6" type="checkbox" /></div><div class="actions"><button class="primary">保存设置</button><button type="button" id="discover" disabled>立即发现</button></div></form>
             <div class="hint" id="availability" style="margin-top:12px"></div>
           </section>
         </div>
-        <section class="card tablecard"><div class="tabletitle"><h2 style="margin:0">节点表现</h2><span class="hint" id="updated">-</span></div><div class="scroll"><table><thead><tr><th>排名 / 节点</th><th>来源</th><th>连接状态</th><th>TCP 连接耗时</th><th>快速作业胜出</th><th>最近胜出</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div></section>
-        <footer>排名反映本机观察到的快速作业发布表现。TCP 连接耗时 不等于区块传播延迟。</footer>
+        <section class="card tablecard">
+          <div class="tabletitle"><h2 style="margin:0">节点表现</h2><div class="row"><label for="sort" class="hint">排序</label><select id="sort"><option value="ping">TCP 延迟</option><option value="rank">快速记录排名</option><option value="blocks">快速新区块数</option><option value="connected">首次连接时间</option><option value="state">连接状态</option></select><button id="refresh" type="button">刷新</button><span class="hint" id="updated"></span></div></div>
+          <div class="row filters"><input id="peer-search" type="text" placeholder="搜索节点地址" aria-label="搜索节点地址" /><select id="source" aria-label="节点来源"><option value="all">所有来源</option><option value="configured">配置节点</option><option value="managed">固定节点</option><option value="auto">自动发现</option></select><select id="peer-state" aria-label="连接状态"><option value="all">所有状态</option><option value="ready">已握手</option><option value="connecting">连接中</option><option value="failed">连接失败</option><option value="idle">等待连接</option></select></div>
+          <div class="scroll" tabindex="0" aria-label="节点列表"><table><thead><tr><th>Peer / 来源</th><th>连接状态</th><th>TCP 延迟</th><th>快速新区块</th><th>排名</th><th>连接信息</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div>
+        </section>
+        <section class="card detail-panel" id="peer-detail" hidden><div class="tabletitle" style="padding:0"><h2 id="peer-detail-title" class="mono"></h2><button id="close-detail" type="button">关闭详情</button></div><dl id="peer-detail-fields"></dl><ul class="list" id="peer-activity"></ul></section>
+        <div class="lists">
+          <details class="card" id="candidates-panel">
+            <summary>候选节点</summary>
+            <input id="candidates-search" type="text" placeholder="搜索候选地址" aria-label="搜索候选地址" />
+            <ul class="list" id="candidates-list"></ul>
+            <div class="row pager"><button data-page="candidates" data-step="-1">上一页</button><span class="hint" id="candidates-range"></span><button data-page="candidates" data-step="1">下一页</button></div>
+          </details>
+          <details class="card" id="blacklist-panel">
+            <summary id="blacklist-summary">黑名单与淘汰条件</summary>
+            <p class="hint rules" id="blacklist-rules"></p>
+            <div class="row"><input id="blacklist-search" type="text" placeholder="搜索黑名单地址" aria-label="搜索黑名单地址" /><button type="button" id="clear" disabled>清空黑名单</button></div>
+            <ul class="list" id="blacklist-list"></ul>
+            <div class="row pager"><button data-page="blacklist" data-step="-1">上一页</button><span class="hint" id="blacklist-range"></span><button data-page="blacklist" data-step="1">下一页</button></div>
+          </details>
+        </div>
+        <footer>排名按快速作业发布记录计算。延迟为 TCP 建连耗时。</footer>
       </section>
     </main>
     <script>
       "use strict";
       const token = "__P2P_FAST_CSRF_TOKEN__", $ = (id) => document.getElementById(id);
+      const loginToken = "__P2P_FAST_LOGIN_CSRF_TOKEN__";
       const authenticated = token.length === 64;
       $("login").hidden = authenticated;
       $("management").hidden = !authenticated;
@@ -84,7 +116,7 @@
         const button = event.target.querySelector("button");
         button.disabled = true;
         try {
-          const r = await fetch("/api/p2p-fast/authenticate", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify({ uuid: $("uuid").value.trim() }) });
+          const r = await fetch("/api/p2p-fast/authenticate", { method: "POST", headers: { "Content-Type": "application/json", "X-P2P-CSRF-Token": loginToken }, credentials: "same-origin", body: JSON.stringify({ uuid: $("uuid").value.trim() }) });
           if (!r.ok) {
             let e = {};
             try { e = await r.json(); } catch {}
@@ -97,61 +129,276 @@
           button.disabled = false;
         }
       };
-      let initialized = false, busy = false;
+      let busy = false, currentPeers = [], currentActivity = [], selectedPeer = "";
+      let settingsDraft = new Set(), refreshTask = null, refreshTimer, expired = false, lastListsKey;
+      const settingsInputs = { enabled: "enabled", targetPeers: "target", inactiveHours: "inactive", fixedInactiveHours: "fixedinactive", enableIpv6: "ipv6" };
+      const pageSize = 20;
+      const pages = { candidates: { offset: 0, total: 0, requestId: 0 }, blacklist: { offset: 0, total: 0, requestId: 0 } };
+      const source = (p) => p.isConfigured ? "configured" : p.isManaged ? "managed" : "auto";
+      const sourceNames = { configured: "配置节点", managed: "固定节点", auto: "自动发现" };
+      const states = { ready: "已握手", connecting: "连接中", failed: "连接失败", stopped: "已停止", idle: "等待连接" };
+      const errors = { ProbeInProgress: "该节点的探测正在进行", ProbeCapacity: "探测名额已满，请稍后重试", PeerUnreachable: "五次 TCP 探测均未成功", DiscoveryUnavailable: "当前未启用自动发现", FixedPeerLimit: "固定节点已达到 128 个", ConfiguredPeerCannotBeRemoved: "配置节点由配置文件管理" };
       async function api(path, method = "GET", body) {
         const r = await fetch("/api/p2p-fast/" + path, { method, headers: { "Content-Type": "application/json", "X-P2P-CSRF-Token": token }, body: body === undefined ? undefined : JSON.stringify(body), credentials: "same-origin" });
         if (!r.ok) {
           let e = {};
           try { e = await r.json(); } catch {}
-          throw Error(e.error || "请求失败 (" + r.status + ")");
+          if (r.status === 401) {
+            expired = true;
+            clearTimeout(refreshTimer);
+            $("management").hidden = true;
+            $("login").hidden = false;
+            $("uuid").value = "";
+            $("login-status").textContent = "管理会话已过期，请重新登录。";
+            $("uuid").focus();
+          }
+          throw Error(errors[e.error] || e.error || "请求失败 (" + r.status + ")");
         }
         return r.json();
       }
       function time(ms) { return ms ? new Date(ms).toLocaleString() : "-"; }
       async function action(fn) {
-        if (busy) return;
+        if (busy || expired) return;
         busy = true;
-        try { await fn(); await refresh(true); } catch (e) { msg(e.message, true); } finally { busy = false; }
+        msg("正在执行…");
+        try { await fn(); await refresh(true); } catch (e) { if (!expired) msg(e.message, true); } finally { busy = false; }
       }
-      $("addform").onsubmit = (e) => { e.preventDefault(); action(async () => { await api("peers", "POST", { peer: $("peer").value.trim() }); msg("节点已添加"); }); };
-      $("probe").onclick = () => action(async () => { const result = await api("peers/probe", "POST", { peer: $("peer").value.trim() }); msg("TCP 最低连接耗时: " + result.tcpPingMs + " 毫秒"); });
-      $("settings").onsubmit = (e) => { e.preventDefault(); action(async () => { await api("auto", "PUT", { enabled: $("enabled").checked, targetPeers: Number($("target").value), inactiveHours: Number($("inactive").value), fixedInactiveHours: Number($("fixedinactive").value), enableIpv6: $("ipv6").checked }); msg("设置已保存"); initialized = false; }); };
-      $("clear").onclick = () => action(async () => { await api("auto/blacklist", "DELETE"); msg("黑名单已清空"); });
-      $("importbutton").onclick = () => action(async () => { const raw = $("import").value.trim(), list = raw.startsWith("[") ? JSON.parse(raw) : raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean); if (!confirm("用 " + list.length + " 个节点替换固定列表？")) return; await api("peers/import", "POST", list); msg("固定列表已替换"); });
-      $("export").onclick = () => action(async () => { const data = await api("peers/export"), url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" })), a = document.createElement("a"); a.href = url; a.download = "p2p-fast-peers.json"; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); });
-      async function refresh(force = false) {
-        if (busy && !force) return;
+      function probePeer(peer) {
+        return action(async () => {
+          const result = await api("peers/probe", "POST", { peer });
+          msg("TCP 最低连接耗时 " + milliseconds(result.tcpPingMs));
+        });
+      }
+      $("addform").onsubmit = (e) => { e.preventDefault(); action(async () => { await api("peers", "POST", { peer: $("peer").value.trim() }); $("peer").value = ""; msg("节点已添加"); }); };
+      $("probe").onclick = () => { if ($("peer").reportValidity()) probePeer($("peer").value.trim()); };
+      for (const [key, id] of Object.entries(settingsInputs)) $(id).oninput = () => settingsDraft.add(key);
+      $("settings").onsubmit = (e) => {
+        e.preventDefault();
+        if (!settingsDraft.size) return;
+        const patch = {};
+        for (const key of settingsDraft) {
+          const field = $(settingsInputs[key]);
+          patch[key] = field.type === "checkbox" ? field.checked : field.valueAsNumber;
+        }
+        action(async () => {
+          await api("auto", "PUT", patch);
+          for (const [key, value] of Object.entries(patch)) {
+            const field = $(settingsInputs[key]);
+            if (value === (field.type === "checkbox" ? field.checked : field.valueAsNumber)) settingsDraft.delete(key);
+          }
+          msg("设置已保存");
+        });
+      };
+      $("discover").onclick = () => action(async () => { const scan = await api("auto/discovery", "POST"); msg(scan.state === "running" ? "发现正在进行" : "已请求发现"); });
+      $("clear").onclick = () => {
+        if (!confirm("清空全部黑名单？符合条件的节点可再次被自动选择。")) return;
+        action(async () => { await api("auto/blacklist", "DELETE"); pages.blacklist.offset = 0; msg("黑名单已清空"); });
+      };
+      $("importbutton").onclick = () => $("importfile").click();
+      $("importfile").onchange = () => action(async () => {
+        const file = $("importfile").files[0];
+        if (!file) return;
         try {
-          const [peers, auto] = await Promise.all([api("peers"), api("auto")]);
-          $("fixed").textContent = peers.filter((p) => p.isManaged).length;
-          $("auto").textContent = peers.filter((p) => p.isAuto).length;
-          $("candidates").textContent = auto.candidatePeers;
-          $("blacklist").textContent = auto.blacklistedPeers;
-          $("availability").textContent = auto.available ? "自动发现 使用独立 getaddr 连接。" : "自动发现 当前网络未启用自动发现，固定节点仍可管理。";
-          if (!initialized) {
-            const settings = auto.settings;
-            $("enabled").checked = settings.enabled;
-            $("target").value = settings.targetPeers;
-            $("inactive").value = settings.inactiveHours;
-            $("fixedinactive").value = settings.fixedInactiveHours;
-            $("ipv6").checked = settings.enableIpv6;
-            initialized = true;
-          }
-          $("rows").replaceChildren();
-          for (const p of peers) {
-            const row = document.createElement("tr"), values = [p.fastRank + " - " + p.peer + " (Peer " + p.peerId + ")", p.isConfigured ? "配置节点" : p.isManaged ? "固定" : "自动", p.state, p.tcpPingMs === null ? "-" : p.tcpPingMs + " 毫秒", p.fastBlockCount, time(p.lastFastBlockMs)];
-            values.forEach((v, i) => { const td = document.createElement("td"); td.textContent = v; if (i === 0) td.className = "mono"; if (i === 2) { td.className = p.state === "ready" ? "good" : "muted"; td.title = p.lastError || ""; } row.append(td); });
-            const td = document.createElement("td"), button = document.createElement("button");
-            button.textContent = "移除";
-            button.disabled = p.isConfigured;
-            button.onclick = () => action(async () => { await api("peers?peer=" + encodeURIComponent(p.peer), "DELETE"); msg("节点已移除并加入黑名单"); });
-            td.append(button); row.append(td); $("rows").append(row);
-          }
-          if (!peers.length) { const tr = document.createElement("tr"), td = document.createElement("td"); td.colSpan = 7; td.className = "empty"; td.textContent = "暂无节点，请添加一个固定节点开始。"; tr.append(td); $("rows").append(tr); }
-          $("updated").textContent = "更新于 " + new Date().toLocaleTimeString();
-        } catch (e) { msg(e.message, true); }
+          const list = JSON.parse(await file.text());
+          if (!Array.isArray(list) || list.some((p) => typeof p !== "string")) throw Error("JSON 必须是节点地址字符串数组");
+          const result = await api("peers/import?summary=1", "POST", list);
+          msg(`新增 ${result.added} 个 · 已有 ${result.skippedExisting} 个 · 重复 ${result.skippedDuplicate} 个 · 黑名单 ${result.skippedBlocked} 个`);
+        } finally { $("importfile").value = ""; }
+      });
+      $("export").onclick = () => action(async () => { const data = await api("peers/export"), url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" })), a = document.createElement("a"); a.href = url; a.download = "p2p-fast-peers.json"; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); });
+      function duration(since) {
+        let seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+        const days = Math.floor(seconds / 86400); seconds %= 86400;
+        const hours = Math.floor(seconds / 3600); seconds %= 3600;
+        const minutes = Math.floor(seconds / 60); seconds %= 60;
+        return (days ? days + "天 " : "") + hours + "小时 " + minutes + "分 " + seconds + "秒";
       }
-      if (authenticated) { refresh(); setInterval(refresh, 4000); }
+      function milliseconds(value) { return value == null ? "—" : Number(value).toFixed(2) + " ms"; }
+      function cell(row, value, sub = "", className = "") {
+        const td = document.createElement("td"), main = document.createElement("span");
+        main.textContent = value; main.className = className; td.append(main);
+        if (sub) { const small = document.createElement("span"); small.className = "sub"; small.textContent = sub; td.append(small); }
+        row.append(td); return td;
+      }
+      function renderPeers() {
+        const mode = $("sort").value, role = $("source").value, stateFilter = $("peer-state").value;
+        const query = $("peer-search").value.trim().toLowerCase();
+        const peers = currentPeers.filter((peer) => (role === "all" || role === source(peer)) && (stateFilter === "all" || stateFilter === peer.state) && peer.peer.toLowerCase().includes(query));
+        const stateOrder = { ready: 0, connecting: 1, idle: 2, failed: 3, stopped: 4 };
+        peers.sort((a, b) => {
+          const delta = mode === "blocks" ? b.fastBlockCount - a.fastBlockCount : mode === "rank" ? (a.fastRank || Infinity) - (b.fastRank || Infinity) : mode === "connected" ? (a.firstConnectedMs || Infinity) - (b.firstConnectedMs || Infinity) : mode === "state" ? (stateOrder[a.state] ?? 5) - (stateOrder[b.state] ?? 5) : (a.tcpPingMs ?? Infinity) - (b.tcpPingMs ?? Infinity);
+          return delta || a.peer.localeCompare(b.peer);
+        });
+        const focused = document.activeElement?.closest("#rows button");
+        const rows = document.createDocumentFragment();
+        let restoreFocus;
+        for (const p of peers) {
+          const row = document.createElement("tr"); row.dataset.peer = p.peer;
+          cell(row, p.peer, sourceNames[source(p)], "mono");
+          const state = cell(row, states[p.state] || p.state, [p.reconnectCount ? "重试 " + p.reconnectCount + " 次" : "", p.lastError].filter(Boolean).join(" · "), p.state === "ready" ? "good" : "muted");
+          state.title = p.lastError || "";
+          cell(row, milliseconds(p.tcpPingMs), p.probing ? "探测中" : p.probeError || (p.pingSamples ? p.pingSamples + " 次成功探测取最小值" : p.connectionLatencyMs != null ? "最近 TCP 建连耗时" : ""));
+          cell(row, p.fastBlockCount, p.lastFastBlockMs ? "最近 " + time(p.lastFastBlockMs) : "暂无快速记录");
+          cell(row, p.fastRank ? "#" + p.fastRank : "--");
+          const connected = p.state === "ready" && p.connectedSinceMs ? "已连接 " + duration(p.connectedSinceMs) : p.firstConnectedMs ? "首次 " + time(p.firstConnectedMs) : "尚未连接成功";
+          const connection = cell(row, connected, "TCP 建连 " + p.connectionCount + " 次" + (p.lastConnectedMs ? " · 最近 " + time(p.lastConnectedMs) : ""));
+          connection.title = "首次连接：" + time(p.firstConnectedMs);
+          const actions = document.createElement("td"), buttons = document.createElement("div"); buttons.className = "row";
+          if (p.isAuto) { const pin = document.createElement("button"); pin.textContent = "固定"; pin.dataset.action = "pin"; pin.onclick = () => action(async () => { await api("peers", "POST", { peer: p.peer }); msg("节点已固定"); }); buttons.append(pin); }
+          const probe = document.createElement("button"); probe.textContent = "探测"; probe.dataset.action = "probe"; probe.disabled = !!p.probing; probe.title = "执行五次 TCP 探测"; probe.onclick = () => probePeer(p.peer); buttons.append(probe);
+          const detail = document.createElement("button"); detail.textContent = "详情"; detail.dataset.action = "detail"; detail.onclick = () => { selectedPeer = p.peer; renderDetail(); $("peer-detail-title").scrollIntoView({ block: "nearest" }); }; buttons.append(detail);
+          const remove = document.createElement("button"); remove.textContent = "删除并拉黑"; remove.dataset.action = "remove"; remove.disabled = p.isConfigured; remove.onclick = () => { if (confirm("删除并断开 " + p.peer + "，并加入黑名单？")) action(async () => { await api("peers?peer=" + encodeURIComponent(p.peer), "DELETE"); msg("节点已删除并加入黑名单"); }); }; buttons.append(remove);
+          if (focused?.closest("tr").dataset.peer === p.peer) restoreFocus = [...buttons.children].find((button) => button.dataset.action === focused.dataset.action);
+          actions.append(buttons); row.append(actions); rows.append(row);
+        }
+        if (!peers.length) { const tr = document.createElement("tr"), td = document.createElement("td"); td.colSpan = 7; td.className = "empty"; td.textContent = currentPeers.length ? "没有符合筛选条件的节点。" : "暂无节点，请添加一个固定节点开始。"; tr.append(td); rows.append(tr); }
+        $("rows").replaceChildren(rows);
+        restoreFocus?.focus({ preventScroll: true });
+      }
+      function renderDetail() {
+        const peer = currentPeers.find((p) => p.peer === selectedPeer);
+        $("peer-detail").hidden = !peer;
+        if (!peer) return;
+        $("peer-detail-title").textContent = peer.peer;
+        const values = [
+          ["节点来源", sourceNames[source(peer)]], ["握手状态", states[peer.state] || peer.state], ["连接错误", peer.lastError || "—"],
+          ["最近 TCP 建连", milliseconds(peer.connectionLatencyMs)], ["五次探测最低值", peer.lastProbeMs ? milliseconds(peer.tcpPingMs) : "—"],
+          ["成功探测", String(peer.pingSamples) + " / 5"], ["最近探测时间", time(peer.lastProbeMs)], ["探测错误", peer.probeError || "—"],
+          ["首次 TCP 建连", time(peer.firstConnectedMs)], ["最近 TCP 建连时间", time(peer.lastConnectedMs)], ["固定时间", time(peer.fixedSinceMs)],
+          ["自动选择时间", time(peer.autoSelectedMs)], ["快速作业发布", String(peer.fastBlockCount)], ["最近快速作业", time(peer.lastFastBlockMs)],
+        ];
+        const fields = document.createDocumentFragment();
+        for (const [name, value] of values) {
+          const dt = document.createElement("dt"), dd = document.createElement("dd");
+          dt.textContent = name; dd.textContent = value;
+          fields.append(dt, dd);
+        }
+        $("peer-detail-fields").replaceChildren(fields);
+        const events = currentActivity.filter((event) => event.peer === peer.peer);
+        $("peer-activity").replaceChildren(...events.map((event) => {
+          const item = document.createElement("li"), label = document.createElement("span"), meta = document.createElement("span");
+          label.className = "mono"; label.textContent = event.hash;
+          meta.className = "hint"; meta.textContent = `高度 ${event.height} · ${event.confirmed ? "Core 已确认" : event.fast ? "已发布快速作业" : "已接收播报"} · ${time(event.timestampMs)}`;
+          item.append(label, meta);
+          return item;
+        }));
+      }
+      $("close-detail").onclick = () => { selectedPeer = ""; renderDetail(); };
+      for (const field of ["sort", "source", "peer-state", "peer-search"]) $(field).oninput = renderPeers;
+      // Keep change handling for keyboard and programmatic select updates.
+      for (const field of ["sort", "source", "peer-state"]) $(field).onchange = renderPeers;
+
+      const candidateStates = { eligible: "可选择", configured: "配置节点", fixed: "固定节点", automatic: "自动节点", blocked: "在黑名单中", ipv6_disabled: "自动 IPv6 已关闭", expired: "地址已过期" };
+      const blockReasons = { unknown: "旧记录", removed: "手动删除", retry_expired: "重试超时", fixed_inactive: "固定节点无快速记录", auto_inactive: "自动节点无快速记录" };
+      async function refreshList(name) {
+        if (expired || document.hidden || !$(name + "-panel").open) return;
+        const page = pages[name], requestId = ++page.requestId;
+        try {
+          const query = new URLSearchParams({ q: $(name + "-search").value.trim(), limit: pageSize, offset: page.offset });
+          const { items, total } = await api(`auto/${name}?${query}`);
+          if (requestId !== page.requestId || expired) return;
+          page.total = total;
+          if (page.offset > 0 && page.offset >= total) {
+            page.offset = Math.max(0, Math.floor((total - 1) / pageSize) * pageSize);
+            return refreshList(name);
+          }
+          const list = document.createDocumentFragment();
+          for (const row of items) {
+            const li = document.createElement("li"), label = document.createElement("span"), detail = document.createElement("span");
+            label.className = "mono"; label.textContent = row.peer;
+            detail.className = "sub";
+            detail.textContent = name === "candidates" ? `${candidateStates[row.state]} · ${time(row.lastSeenMs)}` : `${blockReasons[row.reason]} · ${time(row.blockedMs)}`;
+            label.append(detail);
+            li.append(label);
+            if (name === "blacklist") {
+              const button = document.createElement("button"); button.type = "button"; button.textContent = "解除";
+              button.setAttribute("aria-label", "解除 " + row.peer);
+              button.onclick = () => action(async () => { await api(`auto/blacklist?peer=${encodeURIComponent(row.peer)}`, "DELETE"); msg("节点已从黑名单移除"); });
+              li.append(button);
+            }
+            list.append(li);
+          }
+          $(name + "-list").replaceChildren(list);
+          $(name + "-range").textContent = total ? `${page.offset + 1}–${page.offset + items.length} / ${total}` : "暂无匹配记录";
+          document.querySelector(`[data-page="${name}"][data-step="-1"]`).disabled = page.offset === 0;
+          document.querySelector(`[data-page="${name}"][data-step="1"]`).disabled = page.offset + pageSize >= total;
+        } catch (e) { if (!expired && requestId === page.requestId) $(name + "-range").textContent = e.message; }
+      }
+      for (const name of Object.keys(pages)) {
+        let debounce;
+        $(name + "-panel").ontoggle = () => refreshList(name);
+        $(name + "-search").oninput = () => {
+          pages[name].offset = 0;
+          pages[name].requestId += 1;
+          clearTimeout(debounce);
+          debounce = setTimeout(() => refreshList(name), 180);
+        };
+      }
+      for (const button of document.querySelectorAll("[data-page]")) button.onclick = () => {
+        const name = button.dataset.page;
+        pages[name].offset += Number(button.dataset.step) * pageSize;
+        return refreshList(name);
+      };
+      function renderOverview({ peers, auto, activity }) {
+        $("fixed").textContent = peers.filter((p) => p.isManaged).length;
+        $("auto").textContent = peers.filter((p) => p.isAuto).length;
+        $("candidates").textContent = auto.candidatePeers;
+        $("blacklist").textContent = auto.blacklistedPeers;
+        const scan = auto.discovery;
+        const description = { idle: "等待下一轮发现", queued: "已加入发现队列", running: "正在发现节点", disabled: auto.available ? "自动发现已关闭" : "当前网络未启用自动发现" };
+        $("availability").textContent = [description[scan.state], scan.completedMs ? `上次完成 ${time(scan.completedMs)}` : "", scan.completedMs && !scan.lastError ? `新增 ${scan.candidatesAdded} 个候选` : "", auto.lastError].filter(Boolean).join(" · ");
+        $("discover").disabled = ["disabled", "running", "queued"].includes(scan.state);
+        $("clear").disabled = auto.blacklistedPeers === 0;
+        $("blacklist-summary").textContent = "黑名单与淘汰条件 · " + auto.blacklistedPeers + " 个";
+        $("blacklist-rules").textContent = `固定或自动节点重试满 1 分钟会被拉黑。连接稳定满 1 分钟后，下一次断线重新计时。\n自动节点 ${auto.settings.inactiveHours} 小时、固定节点 ${auto.settings.fixedInactiveHours} 小时无快速记录时淘汰。配置节点受保护。\n手动删除会拉黑，导入会跳过黑名单。解除后节点可以再次被自动选中。`;
+        for (const [key, id] of Object.entries(settingsInputs)) {
+          if (settingsDraft.has(key)) continue;
+          const field = $(id);
+          if (field.type === "checkbox") field.checked = auto.settings[key];
+          else field.value = auto.settings[key];
+        }
+        currentPeers = peers;
+        currentActivity = activity;
+        renderPeers();
+        renderDetail();
+        $("updated").textContent = "更新于 " + new Date().toLocaleTimeString();
+        const key = [auto.candidatePeers, auto.blacklistedPeers, scan.completedMs].join("/");
+        if (key !== lastListsKey) {
+          lastListsKey = key;
+          for (const name of Object.keys(pages)) refreshList(name);
+        }
+      }
+      function scheduleRefresh() {
+        clearTimeout(refreshTimer);
+        if (!document.hidden && !expired) refreshTimer = setTimeout(() => refresh(), 4000);
+      }
+      async function refresh(force = false) {
+        if (expired || document.hidden || (busy && !force)) { scheduleRefresh(); return; }
+        if (refreshTask) {
+          await refreshTask;
+          if (!force || expired || document.hidden) return;
+          if (refreshTask) return refreshTask;
+        }
+        const task = (async () => {
+          try {
+            renderOverview(await api("overview"));
+            $("data-error").hidden = true;
+          } catch (e) {
+            if (expired) return;
+            $("data-error").textContent = "更新失败 · " + e.message;
+            $("data-error").hidden = false;
+          }
+        })();
+        refreshTask = task;
+        try { await task; } finally { refreshTask = null; scheduleRefresh(); }
+      }
+      $("refresh").onclick = () => refresh();
+      document.addEventListener("visibilitychange", () => {
+        if (!authenticated) return;
+        if (document.hidden) clearTimeout(refreshTimer);
+        else { refresh(); for (const name of Object.keys(pages)) refreshList(name); }
+      });
+      if (authenticated) refresh();
     </script>
   </body>
 </html>

@@ -25,13 +25,14 @@ def addr_payload(records, v2=False):
 
 
 class PeerServer:
-    def __init__(self, host="127.0.0.1", fault=None, address_command="addrv2", addresses=b"\0"):
+    def __init__(self, host="127.0.0.1", fault=None, address_command="addrv2", addresses=b"\0", address_prelude=None):
         self.listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         self.listener.bind((host, 0))
         self.listener.listen()
         self.listener.settimeout(.2)
         self.endpoint = f"[{host}]:{self.listener.getsockname()[1]}" if ":" in host else f"{host}:{self.listener.getsockname()[1]}"
         self.fault, self.address_command, self.addresses = fault, address_command, addresses
+        self.address_prelude = address_prelude
         self.stopping = threading.Event()
         self.ready = threading.Event()
         self.lock = threading.Lock()
@@ -109,7 +110,10 @@ class PeerServer:
                             stream.sendall(LocalPeer.frame("cmpctblock", bytes(89)))
                     elif command == b"getaddr":
                         self.getaddr_count += 1
-                        stream.sendall(LocalPeer.frame(self.address_command, self.addresses))
+                        if fault == "discovery_stall":
+                            continue
+                        prelude = LocalPeer.frame(self.address_command, self.address_prelude) if self.address_prelude else b""
+                        stream.sendall(prelude + LocalPeer.frame(self.address_command, self.addresses))
                     elif command == b"ping":
                         stream.sendall(LocalPeer.frame("pong", payload))
         except OSError:

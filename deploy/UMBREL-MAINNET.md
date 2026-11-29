@@ -21,7 +21,7 @@ image: ghcr.io/bugoao/zig-solopool@sha256:REPLACE_WITH_PUBLISHED_IMAGE_DIGEST
 
 也可使用工作流生成的实际 `sha-*` 标签。镜像 digest 与 Git 提交 SHA 不同，应从发布的镜像信息中取得。
 
-编辑本地 `config.umbrel.json`，填写 RPC 认证、主网固定收款地址和管理 UUID。使用 HTTPS 反代时同时设置 `api.public_origin`，见[反代配置](REVERSE-PROXY.md)。仓库中的同名文件只作为公开模板，不填写真实凭据。
+编辑本地 `config.umbrel.json`，填写 RPC 认证、主网固定收款地址和管理 UUID。HTTPS 反代默认支持 `$host` 和 Host 改写，无需填写 `api.public_origin`；如需严格固定管理来源，可选设置该字段，见[反代配置](REVERSE-PROXY.md)。仓库中的同名文件只作为公开模板，不填写真实凭据。
 
 ## Bitcoin 容器网络
 

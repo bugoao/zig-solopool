@@ -9,12 +9,13 @@ from pathlib import Path
 
 from integration import Core, Pool
 from matrix_support import Evidence
+from p2p_harness import PeerServer
 from regtest import ROOT, Miner, until
 
 
 def run(args):
     evidence = Evidence("logging", args.pool)
-    core = pool = miner = None
+    core = pool = miner = peer = None
     try:
         core = Core(evidence.directory, args.bitcoind)
         config = core.config()
@@ -59,6 +60,29 @@ def run(args):
             evidence.check(level + "_threshold_filters_runtime_events")
             pool.close(); pool = None
             core.drain_longpolls()
+
+        peer = PeerServer(fault="old_version")
+        config = core.config()
+        config["log_level"] = "info"
+        config["p2p"]["enabled"] = True
+        config["bitcoind"]["p2p_fast_peer"] = peer.endpoint
+        pool = Pool(args.pool, evidence.directory / "peer-availability", config, duration=70, console_control=True)
+        path = pool.directory / "pool.log"
+
+        def logs():
+            return path.read_text(encoding="utf-8")
+
+        until(lambda: " WARN p2p listeners offline " in logs(), timeout=37, description="sustained P2P loss warning")
+        connections = peer.connections
+        until(lambda: peer.connections >= connections + 2, timeout=10, description="continued reconnects after warning")
+        assert pool.get("/readyz")["ready"]
+        peer.fault = None
+        until(lambda: " INFO p2p connections restored " in logs(), description="P2P recovery summary")
+        observed = logs()
+        assert observed.count(" WARN p2p listeners offline ") == 1
+        assert observed.count(" INFO p2p connections restored ") == 1
+        assert not re.search(r" INFO p2p fast .*peer ", observed)
+        evidence.check("sustained_total_peer_loss_warns_once_then_recovers_with_quiet_retries")
         return evidence.finish()
     except BaseException as error:
         return evidence.finish(error)
@@ -67,6 +91,8 @@ def run(args):
             miner.close()
         if pool:
             pool.close()
+        if peer:
+            peer.close()
         if core:
             core.close()
 

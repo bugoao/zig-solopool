@@ -39,7 +39,7 @@ def invalid_snapshots(args, core, evidence, original):
     state_path = work / "p2p-fast-auto.json"
     for name in ("version", "label_length", "candidate_scope", "candidate_limit", "duplicate_record"):
         broken = json.loads(original)
-        if name == "version": broken["version"] = 2
+        if name == "version": broken["version"] = 999
         elif name == "label_length": broken["records"][0]["peer"]["len"] = 257
         elif name == "candidate_limit": broken["candidates"] = broken["candidates"][:1] * 4097
         elif name == "duplicate_record": broken["records"].append(broken["records"][0])
@@ -168,7 +168,8 @@ def run(args):
             miner.close()
             fixed_before = pool.manage("peers/export")
             rejects(lambda: pool.manage("peers", "DELETE", {"peer": config["bitcoind"]["p2p_fast_peer"]}))
-            rejects(lambda: pool.manage("peers/import", "POST", [peer.endpoint, peer.endpoint]))
+            pool.manage("peers/import", "POST", [peer.endpoint, peer.endpoint])
+            assert pool.manage("peers/export").count(peer.endpoint) == 1
             rejects(lambda: pool.manage("peers/import", "POST", [f"127.0.0.1:{10000 + i}" for i in range(129)]))
             assert pool.manage("peers/export") == fixed_before
             temp = work / "data/p2p-fast-auto.json.tmp"

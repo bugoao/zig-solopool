@@ -71,12 +71,14 @@ class TimedMiner(Miner):
 def run(args):
     assert args.seconds >= 15 and args.miners >= 2 and args.slow >= 2 and 1 <= args.rate <= 20
     evidence = Evidence("fanout", args.pool, {"seconds": args.seconds, "healthy_miners": args.miners,
-                        "slow_miners": args.slow, "requested_template_events_per_second": args.rate})
+                        "slow_miners": args.slow, "requested_template_events_per_second": args.rate,
+                        "windows_timer_period_ms": args.windows_timer_period_ms})
     core = pool = proxy = publisher = None
     miners, slow, workers, floods = [], [], [], []
     stopping = threading.Event()
     samples, emissions, errors = [], [], []
     latency = {key: [] for key in ("baseline", "pressure", "recovery")}
+    template_applied = {key: [] for key in latency}
     accepted = [0] * args.miners
     stale = [0] * args.miners
     state = {"word": 0, "phase": "baseline"}
@@ -168,8 +170,10 @@ def run(args):
                 print("PHASE", phase, flush=True)
             before = pool.get("/api/stats")["job"]["jobId"]
             state["word"] += 1
+            triggered = time.perf_counter()
             publisher.publish(hash_bytes)
             snapshot = until(lambda: (s if (s := pool.get("/api/stats"))["job"]["jobId"] > before else None), timeout=4, description="fanout event applied")
+            template_applied[phase].append((time.perf_counter() - triggered) * 1000)
             emissions.append((snapshot["job"]["jobId"], cycle, phase))
             assert snapshot["ready"] and not errors, errors
             peak_retained = max(peak_retained, snapshot["job"]["retainedJobs"])
@@ -209,6 +213,7 @@ def run(args):
         evidence.check("healthy_miners_receive_all_observed_jobs_and_continue_shares_through_slow_readers", {
             "accepted_shares": sum(accepted), "stale_shares": sum(stale), "observed_jobs": len(emissions),
             "share_rtt": {key: percentiles(values) for key, values in latency.items()},
+            "template_applied_poll_latency": {key: percentiles(values) for key, values in template_applied.items()},
             "all_healthy_notification_latency": {key: percentiles(values) for key, values in fanout.items()},
             "slow_disconnects": current["totals"]["slow_disconnects"], "peak_retained_jobs": peak_retained,
             "accepted_per_miner": accepted.copy(),
@@ -251,4 +256,12 @@ if __name__ == "__main__":
     parser.add_argument("--miners", type=int, default=64)
     parser.add_argument("--slow", type=int, default=8)
     parser.add_argument("--rate", type=int, default=10)
-    raise SystemExit(0 if run(parser.parse_args()) else 1)
+    args = parser.parse_args()
+    timer = ctypes.WinDLL("winmm") if os.name == "nt" else None
+    # Keep Windows scheduling quantization from changing the offered template rate.
+    args.windows_timer_period_ms = 1 if timer and timer.timeBeginPeriod(1) == 0 else None
+    try:
+        raise SystemExit(0 if run(args) else 1)
+    finally:
+        if args.windows_timer_period_ms:
+            timer.timeEndPeriod(args.windows_timer_period_ms)

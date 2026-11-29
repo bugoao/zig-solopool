@@ -12,7 +12,7 @@
 - P2P `headers` / `cmpctblock` 快速作业，以及 Bitcoin Core 权威模板接管。
 - 原生 ZMTP/SUB 区块通知，无 libzmq 运行依赖。
 - 候选区块持久化、失败重试、统计恢复和正常关闭。
-- Web 控制台、匿名新区块动态和 UUID 认证的 P2P 节点管理。
+- Web 控制台、P2P 新区块动态和 UUID 认证的节点管理。
 - Windows / Linux 回归工作流，使用真实 Bitcoin Core regtest 验证区块接收与故障恢复。
 
 矿池程序仅依赖 Zig 标准库。Python 用于安装工具链、配置转换和测试，不是生产程序的运行依赖。
@@ -89,10 +89,10 @@ cp config.example.json config.local.json
 | `/readyz` | 就绪检查；未就绪时返回 HTTP 503 |
 | `/api/stats` | 当前作业、连接、share、区块和运行统计 |
 | `/api/workers`、`/api/shares`、`/api/blocks` | 矿工、share 和区块查询 |
-| `/api/p2p/activity` | 匿名新区块播报 |
+| `/api/p2p/activity` | 新区块播报与来源标识 |
 | `/p2p-fast-peers` | P2P 管理登录；需要配置管理 UUID |
 
-公开 API 不提供固定收款地址、RPC 认证、Stratum 连接信息或真实 peer 地址。管理 UUID 通过登录表单提交；节点修改使用会话、CSRF 令牌和同源检查。配置及网络接入方式见[配置指南](docs/CONFIGURATION.md)。
+公开新区块动态显示公网数字 IP 端点，域名和非公网地址显示匿名 Peer ID。登录后可查看完整节点地址、连接与探测详情、候选和黑名单。节点修改使用会话及 CSRF 令牌。有关地址公开范围、配置和接入方式，请见[配置指南](docs/CONFIGURATION.md)。
 
 矿工、share 和区块列表使用 `userAgent` 与 `extranonce1` 标识连接，不公开矿机用户名或内部会话编号。历史记录缺少这些身份字段时显示未知身份，不回退显示旧用户名。
 

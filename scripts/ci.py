@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "proxy-auth-", "extended-", "extranonce-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "stratum-io-", "logging-", "state-compat-", "docker-runtime-", "browser-")
+REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "proxy-auth-", "extended-", "extranonce-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "stratum-io-", "logging-", "state-compat-", "large-mempool-", "docker-runtime-", "browser-")
 
 
 def digest(path):
@@ -119,7 +119,7 @@ def main(args):
         run([zig, "build", "-Doptimize=fast", "-p", "zig-out/release-fast"], "fast-build")
         run([zig, "build", "-Dtarget=x86_64-linux-musl", "-Doptimize=fast", "-p", "zig-out/linux"], "linux-cross-build")
     elif args.stage == "protocol":
-        for script in ("config_conversion", "proxy_auth", "log_output", "state_compat", "rpc_readiness", "stratum_io", "regtest", "p2p_matrix", "mask_matrix", "extended"):
+        for script in ("config_conversion", "proxy_auth", "log_output", "state_compat", "rpc_readiness", "stratum_io", "regtest", "p2p_management", "p2p_matrix", "p2p_load", "mask_matrix", "extended", "large_mempool"):
             command = [sys.executable, ROOT / "tests" / (script + ".py"), "--pool", binary]
             if script != "config_conversion": command += ["--bitcoind", bitcoin]
             run(command, script)

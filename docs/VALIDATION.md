@@ -21,7 +21,7 @@ python scripts/ci.py --stage collect
 | 阶段 | 检查内容 |
 | --- | --- |
 | `build` | 报告收集器、格式、Zig 单测、Debug、ReleaseFast、Linux musl 交叉构建 |
-| `protocol` | 配置转换、反代认证、日志、旧状态恢复、RPC 就绪竞态、512 连接 I/O、真实 Core 基础回归、P2P/IPv6、掩码及扩展矩阵 |
+| `protocol` | 配置转换、反代认证、日志、旧状态恢复、RPC 就绪竞态、512 连接 I/O、真实 Core 基础回归、P2P 管理和 IPv6、重连负载、掩码、扩展矩阵及 10,001 笔交易出块 |
 | `container` | 仅 Linux：Compose、镜像、非 root 运行、实际 Stratum 出块、健康检查、Docker SIGTERM 及挂载状态恢复 |
 | `fanout` | 16 个正常矿工、4 个慢连接、30 秒压力及恢复 |
 | `collect` | 收集允许的结果和执行日志，排除配置、钱包和运行数据 |
@@ -32,7 +32,7 @@ python scripts/ci.py --stage collect
 python scripts/ci.py --stage fanout --full
 ```
 
-该模式使用 64 个正常矿工、8 个慢连接和 120 秒负载。压测规模、硬件、网络、客户端读取节奏和采样时长都会影响结果，部署容量按实际环境测量。
+该模式使用 64 个正常矿工、8 个慢连接和 120 秒负载。报告分别记录 share RTT、从触发到 HTTP 观测到模板应用的耗时、以及所有正常矿工收到通知的耗时。通知计时包含客户端约 200 毫秒的请求及读取节奏。Windows 测试进程请求 1 毫秒计时周期，报告记录是否生效，退出时恢复。压测结果适用于所记录的硬件、计时与网络条件。
 
 ## 单元测试
 
@@ -52,13 +52,16 @@ Linux 在安装器执行后使用 `tools/latest/zig-x86_64-linux-0.17.1/zig`，�
 
 ```powershell
 $pool = (Resolve-Path zig-out/release-fast/bin/zig-solopool.exe).Path
-$core = (Resolve-Path tools/ci/bitcoin-31.1/bin/bitcoind.exe).Path
+$core = 'C:\Program Files\Bitcoin\daemon\bitcoind.exe'
 python tests/proxy_auth.py --pool $pool --bitcoind $core
 python tests/rpc_readiness.py --pool $pool --bitcoind $core
 python tests/regtest.py --pool $pool --bitcoind $core
+python tests/p2p_management.py --pool $pool --bitcoind $core
 python tests/p2p_matrix.py --pool $pool --bitcoind $core
+python tests/p2p_load.py --pool $pool --bitcoind $core
 python tests/mask_matrix.py --pool $pool --bitcoind $core
 python tests/extended.py --pool $pool --bitcoind $core
+python tests/large_mempool.py --pool $pool --bitcoind $core
 python tests/config_conversion.py --pool $pool
 ```
 
@@ -73,16 +76,19 @@ python3 tests/rpc_readiness.py --pool "$pool" --bitcoind "$core"
 
 | 测试 | 主要覆盖 |
 | --- | --- |
-| `proxy_auth.py` | 反代保留或改写 Host、显式公共 Origin、HTTPS cookie、UUID、CSRF、来源拒绝和登录限流 |
-| `log_output.py` | 实际进程日志级别、控制字符单行转义、矿机用户名和 RPC 凭据不进入日志 |
+| `proxy_auth.py` | 反代保留 Host、`$host` 去端口、无 Origin 配置时自动兼容 Host 改写、页面令牌隔离、显式 Origin 限制、HTTPS cookie、UUID、CSRF 和登录限流 |
+| `log_output.py` | 实际进程日志级别、单行转义、隐私字段、P2P 持续离线单次告警及恢复摘要 |
 | `state_compat.py` | 旧版统计及待提交文件中的 worker 标签仍可读取，候选真实接收且不重复计数，公开接口不回退泄露用户名 |
 | `rpc_readiness.py` | 分别扣留 Longpoll / 普通 GBT 成功响应，验证旧响应不能覆盖故障、延长宽限期或恢复作业；新请求能够恢复 |
 | `stratum_io.py` | 默认 512 个真实矿机连接、唯一 en1、分片/粘包、首尾矿机提交、线程数不随连接数线性增加及资源回收；记录进程 RSS 样本 |
 | `regtest.py` | Stratum、BIP310、VarDiff、SegWit、固定收款、真实区块接收、P2P/ZMQ、重组、RPC 中断及重启恢复 |
 | `p2p_matrix.py` | IPv4/IPv6、畸形帧、握手故障、addr/addrv2、发现、晋升、黑名单及持久化边界 |
+| `p2p_management.py` | 分页与概览、增量导入及分类计数、黑名单单条解除、并发设置、取消扫描、无效批次回滚和五次 TCP 探测 |
+| `p2p_load.py` | 4 个重复重连节点和 4 个并行管理客户端，记录刷新延迟、INFO 生命周期行数和状态文件改写次数。传入 `--baseline` 可顺序对照原二进制 |
 | `mask_matrix.py` | 65,536 种 mask、561 个位数边界、required bits 切换、历史分配与真实区块接收 |
 | `extended.py` | 64 组 extranonce 长度、ZMTP 异常/分片/恢复及系统停止事件 |
 | `fanout.py` | 慢连接隔离、正常矿工持续收取作业与 share 进度、压力后区块接收和最终统计 |
+| `large_mempool.py` | 10,001 笔独立 SegWit 交易经 Core GBT、Stratum、持久提交进入同一活跃链区块，并核对最终统计及提交队列 |
 | `config_conversion.py` | JSON / dotenv、类型与边界、认证与收款、原生校验、输出保护及错误信息 |
 | `ci_support.py` | 报告白名单与私有配置、钱包、运行状态排除 |
 | `docker_runtime.py` | 非 root 镜像中的实际 Core 出块、健康检查、活跃矿机关闭、SIGTERM 最终保存与同一容器重启恢复 |

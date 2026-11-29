@@ -38,6 +38,7 @@ pub const Server = struct {
     connections: rt.List(rt.Stream),
     session: [64]u8 = undefined,
     csrf: [64]u8 = undefined,
+    login_csrf: [64]u8 = undefined,
     session_started: i64 = 0,
     login_window: i64 = 0,
     login_attempts: u8 = 0,
@@ -46,6 +47,7 @@ pub const Server = struct {
         var server: Server = .{ .config = c, .engine = e, .stats = m, .stratum = s, .submitter = submit, .peers = peers, .connections = rt.List(rt.Stream).init(rt.alloc), .session_started = rt.mono() };
         try secureToken(&server.session);
         try secureToken(&server.csrf);
+        try secureToken(&server.login_csrf);
         return server;
     }
     pub fn start(s: *Server) !void {
@@ -126,7 +128,13 @@ pub const Server = struct {
             return;
         };
         s.route(a, stream, request) catch |err| {
-            const status: u16 = if (err == error.AccessDenied or err == error.PermissionDenied or err == error.NoSpaceLeft or err == error.OutOfMemory or err == error.FileSystem) 500 else if (err == error.PeerUnreachable) 502 else 400;
+            const status: u16 = switch (@as(anyerror, err)) {
+                error.AccessDenied, error.PermissionDenied, error.NoSpaceLeft, error.OutOfMemory, error.FileSystem => 500,
+                error.PeerUnreachable => 502,
+                error.ProbeInProgress, error.DiscoveryUnavailable => 409,
+                error.ProbeCapacity => 429,
+                else => 400,
+            };
             jsonResponse(a, stream, status, .{ .@"error" = @errorName(err) }) catch {};
         };
     }
@@ -148,7 +156,7 @@ pub const Server = struct {
             return jsonResponse(a, stream, if (is_ready) 200 else 503, .{ .ready = is_ready, .rpc = job.rpc, .storage = storage });
         }
         if (get and (std.mem.eql(u8, r.path, "/") or std.mem.eql(u8, r.path, "/index.html"))) return response(stream, 200, "text/html; charset=utf-8", @embedFile("assets/dashboard.html"), "");
-        if (get and std.mem.eql(u8, r.path, "/api/p2p/activity")) return jsonResponse(a, stream, 200, .{ .status = s.peers.publicStatus(), .events = try s.engine.activity.snapshot(a, false, 8) });
+        if (get and std.mem.eql(u8, r.path, "/api/p2p/activity")) return jsonResponse(a, stream, 200, .{ .status = s.peers.publicStatus(), .events = try s.engine.activity.snapshot(a, .public, 8) });
         if (s.config.api.p2p_fast_peer_uuid != null) {
             if (std.mem.eql(u8, r.path, "/p2p-fast-peers")) {
                 if (!get) return jsonResponse(a, stream, 405, .{ .@"error" = "Method not allowed" });
@@ -156,7 +164,7 @@ pub const Server = struct {
             }
             if (std.mem.eql(u8, r.path, "/api/p2p-fast/authenticate")) {
                 if (!std.mem.eql(u8, r.method, "POST")) return jsonResponse(a, stream, 405, .{ .@"error" = "Method not allowed" });
-                if (!s.sameOrigin(r)) return jsonResponse(a, stream, 403, .{ .@"error" = "Request origin does not match the management address", .code = "origin_mismatch" });
+                if (!s.allowsManagementOrigin(r, safeEqual(r.header("x-p2p-csrf-token"), &s.login_csrf))) return jsonResponse(a, stream, 403, .{ .@"error" = "Request origin does not match the management address", .code = "origin_mismatch" });
                 if (!s.allowLoginAttempt()) return response(stream, 429, "application/json; charset=utf-8", try rt.json(a, .{ .@"error" = "Too many login attempts; retry after one minute", .code = "login_rate_limited" }), "Retry-After: 60\r\n");
                 const value = try std.json.parseFromSliceLeaky(std.json.Value, a, r.body, .{ .allocate = .alloc_always });
                 const supplied = field(value, "uuid");
@@ -176,7 +184,7 @@ pub const Server = struct {
             }
             if (std.mem.startsWith(u8, r.path, "/api/p2p-fast/")) {
                 if (!s.hasSession(r)) return jsonResponse(a, stream, 401, .{ .@"error" = "Authentication required" });
-                if (!get and (!s.hasCsrf(r.header("x-p2p-csrf-token")) or std.mem.eql(u8, r.header("sec-fetch-site"), "cross-site") or !s.sameOrigin(r))) return jsonResponse(a, stream, 403, .{ .@"error" = "CSRF validation failed" });
+                if (!get and (!s.hasCsrf(r.header("x-p2p-csrf-token")) or !s.allowsManagementOrigin(r, true))) return jsonResponse(a, stream, 403, .{ .@"error" = "CSRF validation failed" });
                 return s.manage(a, stream, r);
             }
         }
@@ -230,65 +238,70 @@ pub const Server = struct {
         s.login_attempts += 1;
         return true;
     }
-    fn sameOrigin(s: *Server, r: Request) bool {
+    fn allowsManagementOrigin(s: *Server, r: Request, page_proven: bool) bool {
         if (std.mem.eql(u8, r.header("sec-fetch-site"), "cross-site")) return false;
         const origin = Origin.parse(r.header("origin")) catch return false;
-        // Forwarded headers are not trusted implicitly. A proxy which rewrites
-        // Host must use an explicit external origin in the server config.
+        // An explicit origin remains strict. Otherwise the page's CSRF token
+        // proves page access even if a proxy rewrites Host or drops its port.
+        // Never infer a trusted origin from client-supplied forwarded headers.
         if (s.config.api.public_origin) |configured| return origin.eql(Origin.parse(configured) catch return false);
-        return origin.matchesAuthority(r.header("host"));
+        return page_proven or origin.matchesAuthority(r.header("host"));
     }
     fn managementPage(s: *Server, a: std.mem.Allocator, r: Request) ![]u8 {
         const source = @embedFile("assets/peers.html");
         const authenticated = s.hasSession(r);
+        var snapshot: [64]u8 = undefined;
         var token: []const u8 = "";
         if (authenticated) {
             s.mutex.lock();
             defer s.mutex.unlock();
-            token = &s.csrf;
+            snapshot = s.csrf;
+            token = &snapshot;
         }
-        const marker = "__P2P_FAST_CSRF_TOKEN__";
-        const count = std.mem.count(u8, source, marker);
-        const size = if (token.len >= marker.len)
-            source.len + count * (token.len - marker.len)
-        else
-            source.len - count * (marker.len - token.len);
-        const page = try a.alloc(u8, size);
-        _ = std.mem.replace(u8, source, marker, token, page);
-        return page;
+        const page = try std.mem.replaceOwned(u8, a, source, "__P2P_FAST_CSRF_TOKEN__", token);
+        defer a.free(page);
+        return std.mem.replaceOwned(u8, a, page, "__P2P_FAST_LOGIN_CSRF_TOKEN__", &s.login_csrf);
     }
     fn manage(s: *Server, a: std.mem.Allocator, stream: rt.Stream, r: Request) !void {
-        if (std.mem.eql(u8, r.method, "GET") and std.mem.eql(u8, r.path, "/api/p2p-fast/activity")) return jsonResponse(a, stream, 200, try s.engine.activity.snapshot(a, true, 64));
+        if (std.mem.eql(u8, r.method, "GET") and std.mem.eql(u8, r.path, "/api/p2p-fast/activity")) return jsonResponse(a, stream, 200, try s.engine.activity.snapshot(a, .management, 64));
         const get = std.mem.eql(u8, r.method, "GET");
         const post = std.mem.eql(u8, r.method, "POST");
         const del = std.mem.eql(u8, r.method, "DELETE");
         const value = if (r.body.len > 0) try std.json.parseFromSliceLeaky(std.json.Value, a, r.body, .{ .allocate = .alloc_always }) else std.json.Value.null;
+        if (get and std.mem.eql(u8, r.path, "/api/p2p-fast/overview")) return jsonResponse(a, stream, 200, try s.peers.overview(a));
         if (get and std.mem.eql(u8, r.path, "/api/p2p-fast/peers")) return jsonResponse(a, stream, 200, try s.peers.snapshots(a));
         if (get and std.mem.eql(u8, r.path, "/api/p2p-fast/auto")) return jsonResponse(a, stream, 200, try s.peers.status(a));
+        if (get and std.mem.eql(u8, r.path, "/api/p2p-fast/auto/candidates")) return jsonResponse(a, stream, 200, try s.peers.candidatePage(a, try pageQuery(a, r.target)));
+        if (get and std.mem.eql(u8, r.path, "/api/p2p-fast/auto/blacklist")) return jsonResponse(a, stream, 200, try s.peers.blockedPage(a, try pageQuery(a, r.target)));
+        if (post and std.mem.eql(u8, r.path, "/api/p2p-fast/auto/discovery")) return jsonResponse(a, stream, 202, try s.peers.requestDiscovery(a));
         if (get and std.mem.eql(u8, r.path, "/api/p2p-fast/peers/export")) return jsonResponse(a, stream, 200, try s.peers.exportPeers(a));
         if (std.mem.eql(u8, r.method, "PUT") and std.mem.eql(u8, r.path, "/api/p2p-fast/auto")) {
             if (value != .object) return error.InvalidPeerSettings;
-            var settings = (try s.peers.status(a)).settings;
-            settings.enabled = rt.boolean(field(value, "enabled"), settings.enabled);
-            settings.enableIpv6 = rt.boolean(field(value, "enableIpv6"), settings.enableIpv6);
-            settings.targetPeers = try smallInteger(field(value, "targetPeers"), settings.targetPeers);
-            settings.inactiveHours = try smallInteger(field(value, "inactiveHours"), settings.inactiveHours);
-            settings.fixedInactiveHours = try smallInteger(field(value, "fixedInactiveHours"), settings.fixedInactiveHours);
-            try s.peers.update(settings);
+            try s.peers.update(.{
+                .enabled = optionalBoolean(field(value, "enabled")),
+                .enableIpv6 = optionalBoolean(field(value, "enableIpv6")),
+                .targetPeers = try smallInteger(field(value, "targetPeers")),
+                .inactiveHours = try smallInteger(field(value, "inactiveHours")),
+                .fixedInactiveHours = try smallInteger(field(value, "fixedInactiveHours")),
+            });
             return jsonResponse(a, stream, 200, try s.peers.status(a));
         }
         if (del and std.mem.eql(u8, r.path, "/api/p2p-fast/auto/blacklist")) {
-            try s.peers.clearBlacklist();
+            const peer = try queryOptional(a, r.target, "peer");
+            const removed = try s.peers.clearBlacklist(peer);
+            if (peer != null) return jsonResponse(a, stream, 200, .{ .removed = removed });
             return jsonResponse(a, stream, 200, try s.peers.status(a));
         }
         if (post and std.mem.eql(u8, r.path, "/api/p2p-fast/peers/import")) {
-            if (value != .array or value.array.items.len > 128) return error.InvalidPeerImport;
+            if (value != .array or value.array.items.len > 4096) return error.InvalidPeerImport;
             const peers = try a.alloc([]const u8, value.array.items.len);
             for (value.array.items, 0..) |p, i| {
                 if (p != .string) return error.InvalidPeerImport;
                 peers[i] = p.string;
             }
-            try s.peers.importPeers(peers);
+            const summary = std.mem.eql(u8, try query(a, r.target, "summary"), "1");
+            const result = try s.peers.importCounted(peers);
+            if (summary) return jsonResponse(a, stream, 200, result);
             return jsonResponse(a, stream, 200, try s.peers.snapshots(a));
         }
         const peer = if (field(value, "peer") == .string) rt.str(field(value, "peer")) else try query(a, r.target, "peer");
@@ -328,10 +341,23 @@ fn field(v: std.json.Value, key: []const u8) std.json.Value {
     while (it.next()) |e| if (std.ascii.eqlIgnoreCase(e.key_ptr.*, key)) return e.value_ptr.*;
     return .null;
 }
-fn smallInteger(v: std.json.Value, fallback: u16) !u16 {
-    if (v == .null) return fallback;
+fn optionalBoolean(v: std.json.Value) ?bool {
+    return if (v == .bool) v.bool else null;
+}
+fn smallInteger(v: std.json.Value) !?u16 {
+    if (v == .null) return null;
     const i = if (v == .integer) v.integer else if (v == .string) try std.fmt.parseInt(i64, v.string, 10) else return error.InvalidInteger;
-    return std.math.cast(u16, i) orelse error.InvalidInteger;
+    return std.math.cast(u16, i) orelse return error.InvalidInteger;
+}
+fn pageQuery(a: std.mem.Allocator, target: []const u8) !peers_module.Page {
+    const offset = try query(a, target, "offset");
+    const limit = try query(a, target, "limit");
+    const search = try query(a, target, "q");
+    var page: peers_module.Page = .{ .search = search };
+    if (offset.len != 0) page.offset = try std.fmt.parseInt(usize, offset, 10);
+    if (limit.len != 0) page.limit = try std.fmt.parseInt(usize, limit, 10);
+    if (page.limit == 0 or page.limit > 100 or page.search.len > 256) return error.InvalidPeerPage;
+    return page;
 }
 fn secureToken(out: *[64]u8) !void {
     var bytes: [32]u8 = undefined;
@@ -377,13 +403,16 @@ fn decodeUri(a: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 fn query(a: std.mem.Allocator, target: []const u8, key: []const u8) ![]const u8 {
-    const start = std.mem.indexOfScalar(u8, target, '?') orelse return "";
+    return (try queryOptional(a, target, key)) orelse "";
+}
+fn queryOptional(a: std.mem.Allocator, target: []const u8, key: []const u8) !?[]const u8 {
+    const start = std.mem.indexOfScalar(u8, target, '?') orelse return null;
     var items = std.mem.splitScalar(u8, target[start + 1 ..], '&');
     while (items.next()) |part| {
-        const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
-        if (std.mem.eql(u8, part[0..eq], key)) return decodeUri(a, part[eq + 1 ..]);
+        const eq = std.mem.indexOfScalar(u8, part, '=') orelse part.len;
+        if (std.mem.eql(u8, part[0..eq], key)) return if (eq == part.len) "" else try decodeUri(a, part[eq + 1 ..]);
     }
-    return "";
+    return null;
 }
 fn readRequest(a: std.mem.Allocator, stream: rt.Stream) !Request {
     var buffer = rt.List(u8).init(a);
@@ -430,12 +459,14 @@ fn jsonResponse(a: std.mem.Allocator, stream: rt.Stream, status: u16, value: any
 fn response(stream: rt.Stream, status: u16, content_type: []const u8, body: []const u8, extra: []const u8) !void {
     const reason = switch (status) {
         200 => "OK",
+        202 => "Accepted",
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
