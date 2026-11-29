@@ -17,7 +17,46 @@ pub const Rpc = struct {
         };
     }
     fn fetch(r: *Rpc, payload: []const u8, auth: []const u8, writer: *std.Io.Writer) anyerror!std.http.Client.FetchResult {
-        return r.client.fetch(.{ .location = .{ .url = r.config.bitcoind.rpc_url }, .method = .POST, .payload = payload, .response_writer = writer, .redirect_behavior = .unhandled, .headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } } });
+        const uri = try std.Uri.parse(r.config.bitcoind.rpc_url);
+        var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = try (uri.host orelse return error.UriMissingHost).toRaw(&host_buffer);
+        const headers: std.http.Client.Request.Headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } };
+        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.mem.indexOfScalar(u8, host, '_') == null) {
+            return r.client.fetch(.{ .location = .{ .uri = uri }, .method = .POST, .payload = payload, .response_writer = writer, .redirect_behavior = .unhandled, .headers = headers });
+        }
+        // std.http.Client.fetch applies RFC 1123 hostname validation before
+        // connecting. Supply a connection validated for Docker DNS instead.
+        // Keep the original URI for Host, wallet paths and query parameters.
+        var request = request: {
+            const connection = try r.client.connect(try rt.hostName(host), uri.port orelse 80, .plain);
+            errdefer {
+                connection.closing = true;
+                r.client.connection_pool.release(connection, rt.io);
+            }
+            break :request try r.client.request(.POST, uri, .{ .connection = connection, .redirect_behavior = .unhandled, .headers = headers });
+        };
+        defer request.deinit();
+        request.transfer_encoding = .{ .content_length = payload.len };
+        var body = try request.sendBodyUnflushed(&.{});
+        try body.writer.writeAll(payload);
+        try body.end();
+        try request.connection.?.flush();
+        var response = try request.receiveHead(&.{});
+        const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try rt.alloc.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try rt.alloc.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        defer rt.alloc.free(decompress_buffer);
+        var transfer_buffer: [64]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        _ = reader.streamRemaining(writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            else => |e| return e,
+        };
+        return .{ .status = response.head.status };
     }
     pub fn call(r: *Rpc, method: []const u8, params: anytype, ms: ?i64) !std.json.Parsed(std.json.Value) {
         const payload = try rt.json(rt.alloc, .{ .jsonrpc = "2.0", .id = @as(u32, 1), .method = method, .params = params });

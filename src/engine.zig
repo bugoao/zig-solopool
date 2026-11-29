@@ -17,6 +17,7 @@ pub const Engine = struct {
     verified: ?*Job = null,
     counter: std.atomic.Value(u64) = .init(0),
     epoch: u64 = 0,
+    failure_epoch: u64 = 0,
     online: bool = false,
     failure_since: ?i64 = null,
     last_refresh: i64 = 0,
@@ -148,6 +149,7 @@ pub const Engine = struct {
         defer e.rpc_refresh_mutex.unlock();
         e.mutex.lock();
         const request_epoch = e.epoch;
+        const failure_epoch = e.failure_epoch;
         e.mutex.unlock();
         try e.rpc.guard();
         var response = try e.rpc.regular("getblocktemplate", .{.{ .rules = [_][]const u8{"segwit"} }});
@@ -162,19 +164,30 @@ pub const Engine = struct {
             e.refresh_requested.store(true, .release);
             return;
         }
-        try e.applyResponse(result, source);
+        try e.applyResponse(result, source, failure_epoch);
     }
-    fn applyResponse(e: *Engine, result: std.json.Value, source: []const u8) !void {
+    /// Caller holds refresh_mutex, serializing publication with failed().
+    fn applyResponse(e: *Engine, result: std.json.Value, source: []const u8, failure_epoch: u64) !void {
         e.mutex.lock();
         const reuse = if (e.verified) |v| v.txs.retain() else null;
         e.mutex.unlock();
         defer if (reuse) |v| v.release();
         const j = try Job.fromGbt(e.config, result, e.nextId(), reuse, source);
         errdefer j.release();
-        e.activity.confirm(j.prev, j.height - 1);
         const lp = rt.str(rt.get(result, "longpollid"));
         const lp_copy = try rt.alloc.dupe(u8, lp);
         e.mutex.lock();
+        if (failure_epoch != e.failure_epoch) {
+            const current_failure_epoch = e.failure_epoch;
+            e.mutex.unlock();
+            rt.alloc.free(lp_copy);
+            j.release();
+            // Only a request started after the latest failure may restore
+            // readiness or restart the grace period for existing assignments.
+            e.refresh_requested.store(true, .release);
+            rt.log("template_response_superseded", .{ .source = source, .request_failure_epoch = failure_epoch, .failure_epoch = current_failure_epoch });
+            return;
+        }
         const resume_work = e.current != null and !e.availableLocked();
         if (e.longpoll_id.len > 0) rt.alloc.free(e.longpoll_id);
         e.longpoll_id = lp_copy;
@@ -182,12 +195,16 @@ pub const Engine = struct {
         e.failure_since = null;
         e.last_refresh = rt.now();
         e.mutex.unlock();
+        e.activity.confirm(j.prev, j.height - 1);
         // After grace expires clients can have discarded every assignment.
         // An unchanged GBT must still receive a new public id and clean notify.
         if (!try e.publish(j, true, resume_work, false)) j.release();
     }
     fn failed(e: *Engine, err: anyerror) void {
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
         e.mutex.lock();
+        e.failure_epoch += 1;
         e.online = false;
         if (e.failure_since == null) e.failure_since = rt.mono();
         const permanent = !(err == error.RpcTimeout or err == error.RpcHttpError or err == error.RpcRejected or err == error.ConnectionRefused or err == error.ConnectionResetByPeer or err == error.ConnectionTimedOut or err == error.HttpConnectionClosing or err == error.ReadFailed or err == error.UnexpectedEndOfStream);
@@ -288,12 +305,12 @@ pub const Engine = struct {
     }
 
     fn longpollOnce(e: *Engine) !void {
-        const id = blk: {
+        const request = blk: {
             e.mutex.lock();
             defer e.mutex.unlock();
-            if (!e.online) break :blk try rt.alloc.dupe(u8, "");
-            break :blk try rt.alloc.dupe(u8, e.longpoll_id);
+            break :blk .{ .id = try rt.alloc.dupe(u8, if (e.online) e.longpoll_id else ""), .failure_epoch = e.failure_epoch };
         };
+        const id = request.id;
         defer rt.alloc.free(id);
         if (id.len == 0) {
             rt.sleep(200);
@@ -309,7 +326,7 @@ pub const Engine = struct {
         e.mutex.lock();
         const superseded = !std.mem.eql(u8, e.longpoll_id, id) and !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
         e.mutex.unlock();
-        if (!superseded) try e.applyResponse(result, "longpoll");
+        if (!superseded) try e.applyResponse(result, "longpoll", request.failure_epoch);
     }
     /// No RPC or miner socket writes in the speculative header path.
     pub fn fastHeader(e: *Engine, h: [80]u8, peer: []const u8) !bool {
@@ -364,20 +381,67 @@ test "unchanged GBT republishes clean work after RPC grace expires" {
     defer e.deinit();
     var parsed = try fixtures.template();
     defer parsed.deinit();
-    try e.applyResponse(parsed.value, "test");
+    try e.applyResponse(parsed.value, "test", e.failure_epoch);
     const original = e.current.?.retain();
     defer original.release();
     e.online = false;
     e.failure_since = rt.mono() - 501;
     try std.testing.expect(e.acquire() == null);
-    try e.applyResponse(parsed.value, "test");
+    try e.applyResponse(parsed.value, "test", e.failure_epoch);
     try std.testing.expect(e.current.?.id != original.id);
     try std.testing.expect(e.current.?.clean);
     try std.testing.expectEqualSlices(u8, &original.fingerprint, &e.current.?.fingerprint);
     const resumed_id = e.current.?.id;
-    try e.applyResponse(parsed.value, "test");
+    try e.applyResponse(parsed.value, "test", e.failure_epoch);
     try std.testing.expectEqual(resumed_id, e.current.?.id);
     try std.testing.expectEqual(@as(u64, 2), e.epoch);
+}
+
+test "late RPC successes cannot restore readiness or reset an expired failure grace" {
+    const fixtures = @import("job_tests.zig");
+    var c = fixtures.setup();
+    c.bitcoind.failure_grace_ms = 500;
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    try parsed.value.object.put(parsed.arena.allocator(), "longpollid", .{ .string = "initial" });
+    try e.applyResponse(parsed.value, "startup", e.failure_epoch);
+    const original = e.snapshot();
+    const in_flight_epoch = e.failure_epoch;
+    e.failed(error.HttpConnectionClosing);
+    e.failure_since = rt.mono() - 501;
+    const failure_since = e.failure_since;
+    try parsed.value.object.put(parsed.arena.allocator(), "height", .{ .integer = 103 });
+    try parsed.value.object.put(parsed.arena.allocator(), "longpollid", .{ .string = "late" });
+    for ([_][]const u8{ "event", "longpoll" }) |source| {
+        try e.applyResponse(parsed.value, source, in_flight_epoch);
+        const offline = e.snapshot();
+        try std.testing.expect(!offline.ready and !offline.rpc);
+        try std.testing.expectEqual(original.jobId, offline.jobId);
+        try std.testing.expectEqual(original.epoch, offline.epoch);
+        try std.testing.expectEqual(original.lastRefreshMs, offline.lastRefreshMs);
+        try std.testing.expectEqual(failure_since, e.failure_since);
+        try std.testing.expectEqualStrings("initial", e.longpoll_id);
+        try std.testing.expect(e.acquire() == null);
+        try std.testing.expect(!e.live(original.jobId));
+        try std.testing.expect(e.refresh_requested.swap(false, .acq_rel));
+    }
+    // A second failure also invalidates requests started after the first one,
+    // while preserving the start of the original grace interval.
+    const retry_epoch = e.failure_epoch;
+    e.failed(error.RpcHttpError);
+    try e.applyResponse(parsed.value, "rpc_retry", retry_epoch);
+    try std.testing.expect(!e.snapshot().ready);
+    try std.testing.expectEqual(failure_since, e.failure_since);
+    try e.applyResponse(parsed.value, "rpc_retry", e.failure_epoch);
+    try std.testing.expect(e.snapshot().ready and e.snapshot().rpc);
+    try std.testing.expect(e.failure_since == null);
+    try std.testing.expect(e.current.?.id != original.jobId);
+    try std.testing.expect(e.current.?.clean);
+    try std.testing.expectEqualStrings("late", e.longpoll_id);
 }
 
 test "assignment reissues preserve targets payload ownership and fast deadline without RPC" {
@@ -389,7 +453,7 @@ test "assignment reissues preserve targets payload ownership and fast deadline w
     defer e.deinit();
     var parsed = try fixtures.template();
     defer parsed.deinit();
-    try e.applyResponse(parsed.value, "test");
+    try e.applyResponse(parsed.value, "test", e.failure_epoch);
     const original = e.current.?.retain();
     defer original.release();
     const refreshed = e.last_refresh;

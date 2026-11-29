@@ -83,6 +83,15 @@ pub fn log(comptime event: []const u8, value: anytype) void {
 }
 
 pub const Stream = std.Io.net.Stream;
+pub fn hostName(host: []const u8) std.Io.net.HostName.ValidateError!std.Io.net.HostName {
+    // Docker DNS accepts underscores in container/service labels. Keep Zig's
+    // label and length checks, then resolve the original name unchanged.
+    var buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+    if (host.len > buffer.len) return error.NameTooLong;
+    for (host, 0..) |ch, i| buffer[i] = if (ch == '_') 'a' else ch;
+    try std.Io.net.HostName.validate(buffer[0..host.len]);
+    return .{ .bytes = host };
+}
 pub fn connect(host: []const u8, port: u16, ms: i64) !Stream {
     if (@import("builtin").os.tag == .windows) {
         const Result = union(enum) { stream: anyerror!Stream, expired: void };
@@ -110,12 +119,12 @@ pub fn connect(host: []const u8, port: u16, ms: i64) !Stream {
     // handshake and stream I/O still use their explicit deadlines.
     const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
     if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
-    return (try std.Io.net.HostName.init(host)).connect(io, port, options);
+    return (try hostName(host)).connect(io, port, options);
 }
 fn connectOne(host: []const u8, port: u16) anyerror!Stream {
     const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
     if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
-    return (try std.Io.net.HostName.init(host)).connect(io, port, options);
+    return (try hostName(host)).connect(io, port, options);
 }
 pub fn read(s: Stream, dest: []u8, ms: i64) !usize {
     if (@import("builtin").os.tag == .windows) return readWindows(s, dest, ms);

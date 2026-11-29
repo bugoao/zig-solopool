@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPORT_PREFIXES = ("regtest-", "extended-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "browser-")
+REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "extended-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "browser-")
 
 
 def digest(path):
@@ -119,7 +119,7 @@ def main(args):
         run([zig, "build", "-Doptimize=fast", "-p", "zig-out/release-fast"], "fast-build")
         run([zig, "build", "-Dtarget=x86_64-linux-musl", "-Doptimize=fast", "-p", "zig-out/linux"], "linux-cross-build")
     elif args.stage == "protocol":
-        for script in ("config_conversion", "regtest", "p2p_matrix", "mask_matrix", "extended"):
+        for script in ("config_conversion", "rpc_readiness", "regtest", "p2p_matrix", "mask_matrix", "extended"):
             command = [sys.executable, ROOT / "tests" / (script + ".py"), "--pool", binary]
             if script != "config_conversion": command += ["--bitcoind", bitcoin]
             run(command, script)

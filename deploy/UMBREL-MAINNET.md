@@ -28,6 +28,31 @@ docker compose -f docker-compose.umbrel.yml up -d
 docker compose -f docker-compose.umbrel.yml ps
 ```
 
+## 启动时出现 InvalidHostName
+
+旧镜像使用 Zig 的 RFC 1123 主机名校验，会拒绝 `bitcoin_bitcoind_1` 等带下划线的 Docker 容器名。首次 RPC 请求失败后程序退出，`restart: unless-stopped` 会反复启动容器。修复后的程序允许 HTTP RPC、P2P 和 ZMQ 使用这些名称，并保留 DNS 标签长度及其他字符检查。
+
+暂时无法更新镜像时，用上面的 `docker network inspect` 命令查出 Bitcoin 容器在 `umbrel_main_network` 中的 IPv4 地址，将 `config.umbrel.json` 中这三个地址的主机部分全部替换为该 IP：
+
+```json
+{
+  "bitcoind": {
+    "rpc_url": "http://BITCOIN_CONTAINER_IP:8332",
+    "p2p_fast_peer": "BITCOIN_CONTAINER_IP:8333",
+    "zmq_block_urls": ["tcp://BITCOIN_CONTAINER_IP:28332"]
+  }
+}
+```
+
+这只是合并到原配置的片段，保留原有认证等字段；端口使用 Core 实际监听的值。`BITCOIN_CONTAINER_IP` 必须替换为真实 IP。仅修改 RPC 地址仍会在 P2P 或 ZMQ 初始化时失败。保存后重建矿池容器，使配置挂载重新生效：
+
+```sh
+docker compose -f docker-compose.umbrel.yml up -d --force-recreate zig-solopool
+docker compose -f docker-compose.umbrel.yml logs --tail=100 -f zig-solopool
+```
+
+容器 IP 可能在 Bitcoin 容器重建后变化；长期部署应更新到包含修复的镜像，或为 Bitcoin 容器配置不含下划线的稳定网络别名。`--check-config` 只检查配置内容，不会连接 Core，不能替代启动和 `/readyz` 验收。
+
 ## 上线验收
 
 确认两个端口可用，并确认 Core 已同步且矿池 ready：

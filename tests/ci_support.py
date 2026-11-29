@@ -17,10 +17,12 @@ class CollectionTests(unittest.TestCase):
             root = Path(temporary)
             files = {
                 "regtest-case/result.json": '{"status":"passed"}',
+                "rpc-readiness-case/result.json": '{"status":"passed"}',
                 "fanout-latest.json": '{"status":"passed"}',
                 "config-conversion-case.json": '{"status":"passed"}',
                 "ci-logs/unit.log": "public CI test log",
                 "regtest-case/config.local.json": "PRIVATE_CREDENTIALS",
+                "rpc-readiness-case/pool/config.local.json": "PRIVATE_CREDENTIALS",
                 "regtest-case/data/stats.json": "PRIVATE_STATE",
                 "regtest-case/bitcoin/regtest/wallets/wallet.dat": "PRIVATE_WALLET",
                 "dev-latest.json": "PRIVATE_SESSION",
@@ -37,10 +39,10 @@ class CollectionTests(unittest.TestCase):
                 destination = root / "artifacts/ci-evidence"
                 ci.collect(destination)
                 manifest = json.loads((destination / "manifest.json").read_text())
-                self.assertEqual(len(manifest["files"]), 4)
+                self.assertEqual(len(manifest["files"]), 5)
                 self.assertFalse(any("PRIVATE_" in path.read_text() for path in destination.rglob("*") if path.is_file()))
                 ci.collect(destination)
-                self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 4)
+                self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 5)
             finally:
                 ci.ROOT = old_root
 

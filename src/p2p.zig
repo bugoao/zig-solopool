@@ -41,7 +41,7 @@ pub const Endpoint = struct {
         errdefer rt.alloc.free(owned);
         for (owned) |*ch| ch.* = std.ascii.toLower(ch.*);
         const ip = std.Io.net.IpAddress.parse(owned, port) catch null;
-        if (ip == null) _ = try std.Io.net.HostName.init(owned);
+        if (ip == null) _ = try rt.hostName(owned);
         const canonical = if (ip) |address| try std.fmt.allocPrint(rt.alloc, "{f}", .{address}) else try std.fmt.allocPrint(rt.alloc, "{s}:{d}", .{ owned, port });
         errdefer rt.alloc.free(canonical);
         if (canonical.len > 256) return error.InvalidPeerEndpoint;

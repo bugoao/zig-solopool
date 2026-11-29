@@ -199,6 +199,15 @@ node tests/browser.cjs
 - 首次 GitHub 托管 Ubuntu real-core 运行在启动后发生连接重置。日志定位为 Zig 0.17.1 POSIX Threaded 后端对非空 connect timeout 直接 panic；Windows 原有分支不受影响。`runtime.connect` 已改为 POSIX 使用标准库支持的无 timeout connect，并新增 loopback 连接回归测试；本机 26 项单测与 Linux musl 交叉构建通过，Linux 实际运行需由修复后的工作流确认。
 - 本地 CI 状态另见 `artifacts/ci-validation-20261129-dc6c1a.json`。仓库快照 `9d1e045` 已推送 `origin/main`；本次修复提交后的 GitHub 托管运行尚待验收。Linux/POSIX 实际运行、Docker 构建/启停结果不计为本机已通过。
 
+### 阶段五：RPC 就绪状态竞态与源码快照（2026-11-29）
+
+- GitHub 运行 `46202401639` 的 Ubuntu real-core 已通过，Windows real-core 在 `regtest.py:511` 因故障期间 `/readyz` 返回成功而失败。已用真实 Core 和可控响应顺序复现：RPC 故障仍生效时，迟到的 Longpoll 成功响应可将 503/false 改回 200/true。
+- Engine 为普通刷新和 Longpoll 请求记录故障代次，故障处理与模板发布串行化；故障前请求的成功结果不能恢复就绪、重置宽限期或发布作业，只触发新请求重试。`/readyz` 状态码、JSON 就绪值和 RPC 状态来自同一次引擎快照。
+- 新增 Zig 回归覆盖两条成功路径、连续故障、过期作业及新请求恢复；`tests/rpc_readiness.py` 通过事件控制真实 RPC 响应交错，分别验证 Longpoll 和事件刷新路径，共 4 项。该集成测试先在旧二进制上触发同一错误，再在修复后二进制上通过，已加入 Windows/Ubuntu 的 CI protocol 阶段及结果收集白名单。
+- 本机验证全部通过：31 项 Zig 单测、格式、Debug/ReleaseFast、Linux musl 交叉构建、配置转换 14 项、完整真实 Core 基础回归 27 项、P2P/IPv6 矩阵、65,536 种掩码及 561 个位数边界、64 组 extranonce、ZMTP 异常/分片/恢复和 Windows 控制事件；16+4、30 秒 fanout 压力及压力后真实 Core 出块接收通过。Linux 实际运行与容器验收仍由对应提交的托管工作流确认。
+- 当前快照也纳入工作区原有的 Docker 下划线主机名兼容修复、4 项网络测试及 Umbrel 部署说明，均随本次构建/回归一起验证。以单个新提交记录并推送源码快照；测试产物、构建输出、缓存、工具链、依赖目录、运行数据和私有配置均不进入 Git 提交。
+- 本轮本地证据：`artifacts/rpc-readiness-20261129-080031-0e3651/result.json`、`artifacts/regtest-20261129-080038-dfbb60/result.json`、`artifacts/p2p-matrix-20261129-080241-4517b9/result.json`、`artifacts/mask-matrix-20261129-080507-b471e0/result.json`、`artifacts/extended-20261129-080517-5e54dd/result.json`、`artifacts/fanout-20261129-080734-82e2e5/result.json`；证据文件仅保留本地，不随源码快照提交。
+
 ## 继续开发的明确未完成项
 
 1. 本轮 P2P/IPv6 隔离故障矩阵已通过，范围和真实证据见阶段一；公网多地域长时间发现仍未作为本地 regtest 的验收结论。

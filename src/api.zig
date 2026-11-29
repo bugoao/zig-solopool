@@ -129,17 +129,23 @@ pub const Server = struct {
             jsonResponse(a, stream, status, .{ .@"error" = @errorName(err) }) catch {};
         };
     }
-    fn ready(s: *Server) bool {
-        return s.engine.snapshot().ready and s.stratum.listening.load(.acquire) and s.submitter.healthy.load(.acquire) and s.peers.healthy.load(.acquire);
+    fn ready(s: *Server, engine_ready: bool, storage: bool) bool {
+        return engine_ready and s.stratum.listening.load(.acquire) and storage and s.peers.healthy.load(.acquire);
     }
     fn route(s: *Server, a: std.mem.Allocator, stream: rt.Stream, r: Request) !void {
         const get = std.mem.eql(u8, r.method, "GET");
         if (get and std.mem.eql(u8, r.path, "/api/stats")) {
             const m = s.stats.stats();
-            return jsonResponse(a, stream, 200, .{ .network = s.config.network, .ready = s.ready(), .job = s.engine.snapshot(), .totals = m.totals, .hashrate = m.hashrate, .connections = m.connections, .uptime = m.uptime, .validationAvgNs = m.validation_avg_ns, .zmqNotifications = s.engine.zmq_notifications.load(.monotonic) });
+            const job = s.engine.snapshot();
+            return jsonResponse(a, stream, 200, .{ .network = s.config.network, .ready = s.ready(job.ready, s.submitter.healthy.load(.acquire)), .job = job, .totals = m.totals, .hashrate = m.hashrate, .connections = m.connections, .uptime = m.uptime, .validationAvgNs = m.validation_avg_ns, .zmqNotifications = s.engine.zmq_notifications.load(.monotonic) });
         }
         if (get and (std.mem.eql(u8, r.path, "/healthz") or std.mem.eql(u8, r.path, "/health/live"))) return jsonResponse(a, stream, 200, .{ .live = true });
-        if (get and (std.mem.eql(u8, r.path, "/readyz") or std.mem.eql(u8, r.path, "/health/ready"))) return jsonResponse(a, stream, if (s.ready()) 200 else 503, .{ .ready = s.ready(), .rpc = s.engine.snapshot().rpc, .storage = s.submitter.healthy.load(.acquire) });
+        if (get and (std.mem.eql(u8, r.path, "/readyz") or std.mem.eql(u8, r.path, "/health/ready"))) {
+            const job = s.engine.snapshot();
+            const storage = s.submitter.healthy.load(.acquire);
+            const is_ready = s.ready(job.ready, storage);
+            return jsonResponse(a, stream, if (is_ready) 200 else 503, .{ .ready = is_ready, .rpc = job.rpc, .storage = storage });
+        }
         if (get and (std.mem.eql(u8, r.path, "/") or std.mem.eql(u8, r.path, "/index.html"))) return response(stream, 200, "text/html; charset=utf-8", @embedFile("assets/dashboard.html"), "");
         if (get and std.mem.eql(u8, r.path, "/api/p2p/activity")) return jsonResponse(a, stream, 200, .{ .status = s.peers.publicStatus(), .events = try s.engine.activity.snapshot(a, false, 8) });
         if (s.config.api.p2p_fast_peer_uuid != null) {

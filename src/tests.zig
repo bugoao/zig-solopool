@@ -1,5 +1,6 @@
 test {
     _ = @import("runtime.zig");
+    _ = @import("network_tests.zig");
     _ = @import("bitcoin.zig");
     _ = @import("address.zig");
     _ = @import("vardiff.zig");

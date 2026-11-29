@@ -4,7 +4,7 @@
 
 1. 从固定官方 URL 下载 Zig 0.17.1 和 Bitcoin Core 31.1，校验归档 SHA256。
 2. 格式、单测、debug/fast 构建、Linux musl 交叉编译和 CI 证据收集器测试。
-3. 配置转换、真实 Core 基础回归、P2P/IPv6、mask 穷举、extranonce/ZMTP/停止专项。
+3. 配置转换、RPC 迟到响应与就绪状态竞态、真实 Core 基础回归、P2P/IPv6、mask 穷举、extranonce/ZMTP/停止专项。
 4. 慢读取连接的 fanout 压力和恢复。
 5. Linux 上校验 Compose、构建容器镜像并执行 `--version` 冒烟。
 
@@ -18,4 +18,6 @@ push main / pull request 使用 16 个正常矿工、4 个慢连接和 30 秒压
 
 本地可逐步执行 `python scripts/ci.py --stage install`、`build`、`protocol`、`fanout`（可加 `--full`）和 `collect`。`--stage collect` 不要求先安装工具链。
 
-当前已在开发机验证 Windows 下载/版本入口、actionlint、收集器和本地回归；仓库尚无提交/remote，未触发 GitHub 托管工作流。Linux job、托管 runner 及 Docker 步骤需在提交并运行工作流后获得实际证据。
+`tests/rpc_readiness.py --pool <binary> --bitcoind <bitcoind>` 可独立运行就绪状态回归。它分别扣留 Longpoll 校验响应和事件触发的 GBT 响应，在另一路请求报告故障后放行旧成功结果，验证 503、作业宽限期及新请求恢复；使用事件同步等待处理结果，不依赖固定睡眠碰撞线程调度。
+
+仓库已配置 `origin/main`。本地结果与 GitHub 托管结果分别验收，托管结果以对应提交的 Actions 为准；本地 Linux 交叉编译不代表 Linux 运行或 Docker 验收通过。
