@@ -9,9 +9,8 @@ import time
 from pathlib import Path
 
 from fanout import rss
-from integration import Core, Pool
+from integration import Core, Pool, ROOT, until
 from matrix_support import Evidence
-from regtest import ROOT, until
 
 
 def threads(pid):

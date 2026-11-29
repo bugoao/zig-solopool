@@ -3,7 +3,6 @@ import ipaddress
 import socket
 import struct
 import threading
-import time
 from protocol_harness import LocalPeer
 
 

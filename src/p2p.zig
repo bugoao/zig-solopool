@@ -113,9 +113,6 @@ pub fn publicIp(address: std.Io.net.IpAddress) bool {
     }
 }
 /// Validates the complete addr/addrv2 message before exposing any records.
-pub fn addresses(a: std.mem.Allocator, cmd: []const u8, payload: []const u8, now: i64) ![]Candidate {
-    return addressesInScope(a, cmd, payload, now, false);
-}
 fn addressesInScope(a: std.mem.Allocator, cmd: []const u8, payload: []const u8, now: i64, local_only: bool) ![]Candidate {
     const v2 = std.mem.eql(u8, cmd, "addrv2");
     if (!v2 and !std.mem.eql(u8, cmd, "addr")) return error.InvalidAddressMessage;
@@ -594,14 +591,14 @@ test "discovery rejects malformed tails and filters private addresses" {
     @memcpy(bytes[13..25], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
     @memcpy(bytes[25..29], &[_]u8{ 8, 8, 8, 8 });
     std.mem.writeInt(u16, bytes[29..31], 8333, .big);
-    const list = try addresses(a, "addr", &bytes, 1795889000000);
+    const list = try addressesInScope(a, "addr", &bytes, 1795889000000, false);
     defer a.free(list);
     try std.testing.expectEqual(@as(usize, 1), list.len);
     bytes[25] = 127;
-    const filtered = try addresses(a, "addr", &bytes, 1795889000000);
+    const filtered = try addressesInScope(a, "addr", &bytes, 1795889000000, false);
     defer a.free(filtered);
     try std.testing.expectEqual(@as(usize, 0), filtered.len);
-    try std.testing.expectError(error.Truncated, addresses(a, "addr", bytes[0..30], 1795889000000));
+    try std.testing.expectError(error.Truncated, addressesInScope(a, "addr", bytes[0..30], 1795889000000, false));
 }
 
 test "peer retry window survives brief sessions and resets after a stable minute" {

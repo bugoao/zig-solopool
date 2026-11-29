@@ -5,7 +5,7 @@ import secrets
 import time
 import traceback
 from pathlib import Path
-from regtest import ROOT
+from integration import ROOT
 
 
 class Evidence:

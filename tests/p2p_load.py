@@ -9,10 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fanout import percentiles
-from integration import Core, Pool
+from integration import Core, Pool, until
 from matrix_support import Evidence
 from p2p_harness import PeerServer
-from regtest import until
 
 
 def sample(core, work, binary, peers, seconds, overview):

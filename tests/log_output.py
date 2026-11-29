@@ -7,10 +7,9 @@ import re
 import socket
 from pathlib import Path
 
-from integration import Core, Pool
+from integration import Core, Pool, ROOT, Miner, until
 from matrix_support import Evidence
 from p2p_harness import PeerServer
-from regtest import ROOT, Miner, until
 
 
 def run(args):

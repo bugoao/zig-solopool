@@ -7,7 +7,7 @@ pub const TxSet = struct {
     refs: std.atomic.Value(u32) = .init(1),
     a: std.mem.Allocator,
     raw: []u8,
-    txids: []btc.Hash,
+    transaction_count: usize,
     branch: []btc.Hash,
     witness_root: btc.Hash,
     weight: usize,
@@ -22,20 +22,20 @@ pub const TxSet = struct {
         if (t.refs.fetchSub(1, .acq_rel) == 1) {
             const a = t.a;
             a.free(t.raw);
-            a.free(t.txids);
             a.free(t.branch);
             a.destroy(t);
         }
     }
     pub fn fromJson(a: std.mem.Allocator, value: std.json.Value, reuse: ?*TxSet) !*TxSet {
         if (value != .array or value.array.items.len > 100000) return error.InvalidTransactions;
+        const transactions = value.array.items;
         var sha = std.crypto.hash.sha2.Sha256.init(.{});
         var total: usize = 0;
         var sigops: u64 = 0;
         var count: [8]u8 = undefined;
-        std.mem.writeInt(u64, &count, value.array.items.len, .little);
+        std.mem.writeInt(u64, &count, transactions.len, .little);
         sha.update(&count);
-        for (value.array.items) |tx| {
+        for (transactions) |tx| {
             const data = rt.str(rt.get(tx, "data"));
             const txid = rt.str(rt.get(tx, "txid"));
             const wtxid = rt.str(rt.get(tx, "hash"));
@@ -57,7 +57,6 @@ pub const TxSet = struct {
             sha.update(wtxid);
             sha.update(data);
         }
-        if (total > 4000000) return error.BlockTooLarge;
         var fp: btc.Hash = undefined;
         sha.final(&fp);
         if (reuse) |old| {
@@ -67,9 +66,9 @@ pub const TxSet = struct {
         errdefer a.destroy(t);
         const raw = try a.alloc(u8, total);
         errdefer a.free(raw);
-        const txids = try a.alloc(btc.Hash, value.array.items.len);
-        errdefer a.free(txids);
-        const witness_nodes = try a.alloc(btc.Hash, value.array.items.len + 2);
+        const txids = try a.alloc(btc.Hash, transactions.len);
+        defer a.free(txids);
+        const witness_nodes = try a.alloc(btc.Hash, transactions.len + 2);
         defer a.free(witness_nodes);
         witness_nodes[0] = @splat(0);
         var offset: usize = 0;
@@ -77,7 +76,7 @@ pub const TxSet = struct {
         var witness = false;
         var unique = std.AutoHashMap(btc.Hash, void).init(a);
         defer unique.deinit();
-        for (value.array.items, 0..) |tx, i| {
+        for (transactions, 0..) |tx, i| {
             const data = rt.str(rt.get(tx, "data"));
             const bytes = raw[offset..][0 .. data.len / 2];
             try btc.unhex(bytes, data);
@@ -97,7 +96,7 @@ pub const TxSet = struct {
         }
         const branch = try btc.branches(a, txids);
         errdefer a.free(branch);
-        var node_count = value.array.items.len + 1;
+        var node_count = transactions.len + 1;
         while (node_count > 1) {
             if (node_count % 2 == 1) witness_nodes[node_count] = witness_nodes[node_count - 1];
             var i: usize = 0;
@@ -109,7 +108,7 @@ pub const TxSet = struct {
             }
             node_count = (node_count + 1) / 2;
         }
-        t.* = .{ .a = a, .raw = raw, .txids = txids, .branch = branch, .witness_root = witness_nodes[0], .weight = weight, .sigops = sigops, .has_witness = witness, .fingerprint = fp };
+        t.* = .{ .a = a, .raw = raw, .transaction_count = transactions.len, .branch = branch, .witness_root = witness_nodes[0], .weight = weight, .sigops = sigops, .has_witness = witness, .fingerprint = fp };
         return t;
     }
 };
@@ -139,7 +138,6 @@ pub const Job = struct {
     submit_old: bool = true,
     fingerprint: btc.Hash,
     witness: bool = false,
-    clean: bool = true,
     parent: ?*Job = null,
     pub fn retain(j: *Job) *Job {
         _ = j.refs.fetchAdd(1, .monotonic);
@@ -231,7 +229,7 @@ pub const Job = struct {
             @memcpy(suffix[p + 9 ..][0..commit.len], commit);
         }
         var count_bytes: [9]u8 = undefined;
-        const overhead = 80 * 4 + btc.putVar(&count_bytes, txs.txids.len + 1) * 4;
+        const overhead = 80 * 4 + btc.putVar(&count_bytes, txs.transaction_count + 1) * 4;
         var prefix: []u8 = undefined;
         while (true) {
             const script_len = h_len + flags.len + message.len + en_len;
@@ -329,7 +327,7 @@ pub const Job = struct {
         errdefer rt.alloc.free(out);
         @memcpy(out[0..80], &h);
         var p: usize = 80;
-        p += btc.putVar(out[p..], j.txs.txids.len + 1);
+        p += btc.putVar(out[p..], j.txs.transaction_count + 1);
         if (j.witness) {
             @memcpy(out[p..][0..4], cb[0..4]);
             p += 4;

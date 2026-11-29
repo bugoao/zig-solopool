@@ -10,9 +10,8 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-from integration import Core
+from integration import Core, ROOT, Miner, until
 from matrix_support import Evidence
-from regtest import ROOT, Miner, until
 
 
 def docker(*arguments):

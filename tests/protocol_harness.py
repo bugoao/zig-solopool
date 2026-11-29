@@ -7,19 +7,18 @@ import socket
 import struct
 import threading
 
-from regtest import sha256d
+from integration import sha256d
 
 
 class RpcProxy:
     def __init__(self, rpc):
         self.reject_submissions = threading.Event()
         self.reject_templates = threading.Event()
-        self.longpoll_counts = {}
         self.count_lock = threading.Lock()
         self.regular_gbt_calls = 0
         self.longpoll_connections = set()
         self.template_transform = None
-        self.submit_results = []
+        self.submit_result = None
         self.submit_started = threading.Event()
         self.release_submissions = threading.Event()
         self.release_submissions.set()
@@ -35,32 +34,28 @@ class RpcProxy:
                     return
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 status = 200
+                method = request["method"]
                 params = request.get("params", [])
-                is_longpoll = request["method"] == "getblocktemplate" and params and isinstance(params[0], dict) and params[0].get("longpollid")
+                is_submit = method == "submitblock"
+                is_longpoll = method == "getblocktemplate" and params and isinstance(params[0], dict) and params[0].get("longpollid")
                 try:
-                    if request["method"] == "submitblock":
+                    if is_submit:
                         proxy.submit_started.set()
                         if not proxy.release_submissions.wait(15):
                             raise RuntimeError("Injected submission response timeout")
-                    if request["method"] == "submitblock" and proxy.reject_submissions.is_set():
+                    if is_submit and proxy.reject_submissions.is_set():
                         raise RuntimeError("Injected submission outage")
-                    if request["method"] != "submitblock" and proxy.reject_templates.is_set():
+                    if not is_submit and proxy.reject_templates.is_set():
                         raise RuntimeError("Injected template RPC outage")
                     if is_longpoll:
                         with proxy.count_lock:
-                            key = params[0]["longpollid"]
-                            proxy.longpoll_counts[key] = proxy.longpoll_counts.get(key, 0) + 1
                             proxy.longpoll_connections.add(self.connection)
-                    elif request["method"] == "getblocktemplate":
+                    elif method == "getblocktemplate":
                         with proxy.count_lock:
                             proxy.regular_gbt_calls += 1
-                    with proxy.count_lock:
-                        injected = proxy.submit_results.pop(0) if request["method"] == "submitblock" and proxy.submit_results else None
-                    if injected is not None:
-                        result = injected
-                    else:
-                        result = rpc(request["method"], *request.get("params", []))
-                    if request["method"] == "getblocktemplate" and proxy.template_transform:
+                    submit_result = proxy.submit_result if is_submit else None
+                    result = submit_result(*params) if submit_result is not None else rpc(method, *params)
+                    if method == "getblocktemplate" and proxy.template_transform:
                         result = proxy.template_transform(result)
                     response = {"jsonrpc": "2.0", "id": request["id"], "result": result, "error": None}
                 except (RuntimeError, OSError, ValueError) as error:

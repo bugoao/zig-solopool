@@ -12,7 +12,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from regtest import ROOT, RPC, Miner, available_port, until
+from integration import ROOT, RPC, Miner, available_port, until
 
 
 def run(args):

@@ -7,11 +7,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from integration import Core, Pool
+from integration import Core, Pool, until
 from matrix_support import Evidence
 from p2p_harness import PeerServer, addr_payload
 from p2p_matrix import rejects
-from regtest import until
 
 
 def run(args):

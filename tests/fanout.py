@@ -8,11 +8,10 @@ import socket
 import threading
 import time
 from pathlib import Path
-from integration import Core, Pool
+from integration import Core, Pool, ROOT, Miner, until
 from mask_matrix import ALLOWED
 from matrix_support import Evidence
 from protocol_harness import RpcProxy
-from regtest import ROOT, Miner, until
 from zmq_harness import EventPublisher
 
 

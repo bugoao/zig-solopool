@@ -7,7 +7,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from regtest import ROOT, RPC
+from integration import ROOT, RPC
 
 
 def run(seconds):

@@ -8,10 +8,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from integration import Core, Pool
+from integration import Core, Pool, until
 from matrix_support import Evidence
 from protocol_harness import RpcProxy
-from regtest import until
 from zmq_harness import EventPublisher
 
 

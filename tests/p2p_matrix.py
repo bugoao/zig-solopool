@@ -2,17 +2,15 @@
 from __future__ import annotations
 import argparse
 import json
-import socket
 import struct
 import subprocess
 import time
 import urllib.error
 from pathlib import Path
-from integration import Core, Pool
+from integration import Core, Pool, ROOT, until
 from matrix_support import Evidence
 from p2p_harness import PeerServer, addr_payload
 from protocol_harness import witness_coinbase
-from regtest import ROOT, until
 
 
 def rejects(operation):

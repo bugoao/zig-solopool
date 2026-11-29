@@ -5,6 +5,7 @@ const Config = @import("config.zig").Config;
 const Rpc = @import("rpc.zig").Rpc;
 pub const Job = @import("job.zig").Job;
 const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64) };
+const PublishMode = enum { template, recovery, fast, reissue };
 pub const Snapshot = struct { ready: bool, rpc: bool, height: u32, jobId: u64, source: []const u8, transactions: usize, transactionBytes: usize, retainedJobs: usize, retainedBytes: usize, networkDifficulty: f64, fast: bool, lastRefreshMs: i64, epoch: u64 };
 pub const Engine = struct {
     config: *const Config,
@@ -68,7 +69,7 @@ pub const Engine = struct {
         e.mutex.lock();
         defer e.mutex.unlock();
         const j = e.current;
-        return .{ .ready = e.online and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.txids.len else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
+        return .{ .ready = e.online and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.transaction_count else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
     }
     fn retainedBytesLocked(e: *Engine) usize {
         var total: usize = 0;
@@ -104,25 +105,24 @@ pub const Engine = struct {
         }
     }
     /// Caller holds refresh_mutex; takes ownership only on successful publication.
-    fn publish(e: *Engine, j: *Job, authoritative: bool, resume_work: bool, reissue: bool) !bool {
+    fn publish(e: *Engine, j: *Job, mode: PublishMode) !bool {
         e.mutex.lock();
         if (e.current) |old| {
-            if (!resume_work and !reissue and std.mem.eql(u8, &old.fingerprint, &j.fingerprint)) {
+            if ((mode == .template or mode == .fast) and std.mem.eql(u8, &old.fingerprint, &j.fingerprint)) {
                 e.mutex.unlock();
                 return false;
             }
-            if (!authoritative and !reissue and old.fast) {
+            if (mode == .fast and old.fast) {
                 e.mutex.unlock();
                 return false;
             }
-            if (!resume_work and authoritative and old.fast and j.height < old.height and rt.mono() - old.created_ms < e.config.bitcoind.p2p_fast_job_timeout_ms) {
+            if (mode == .template and old.fast and j.height < old.height and rt.mono() - old.created_ms < e.config.bitcoind.p2p_fast_job_timeout_ms) {
                 e.mutex.unlock();
                 return false;
             }
         }
         const new_block = if (e.current) |old| !std.mem.eql(u8, &old.prev, &j.prev) else true;
-        const clean = resume_work or new_block or !j.submit_old;
-        j.clean = clean;
+        const clean = mode == .recovery or new_block or !j.submit_old;
         e.entries.ensureUnusedCapacity(1) catch |err| {
             e.mutex.unlock();
             return err;
@@ -135,7 +135,7 @@ pub const Engine = struct {
         e.current = j;
         e.epoch += 1;
         e.pruneLocked();
-        if (authoritative) {
+        if (!j.fast) {
             if (e.verified) |old| old.release();
             e.verified = j.retain();
         }
@@ -149,14 +149,14 @@ pub const Engine = struct {
             .source = j.source,
             .job_id = j.id_text,
             .height = j.height,
-            .txs = j.txs.txids.len,
+            .txs = j.txs.transaction_count,
             .reward = rt.fmt("{d} sat", .{j.value}),
             .nbits = rt.fmt("{x:0>8}", .{j.bits}),
             .clean_jobs = clean,
             .peer = if (j.peer.len > 0) j.peer else @as(?[]const u8, null),
             .hash = if (j.fast) rt.fmt("{x}", .{&displayed}) else null,
         };
-        if (reissue) rt.debugLog("job reassigned", fields) else if (new_block) rt.log("new block", fields) else rt.log("template update", fields);
+        if (mode == .reissue) rt.debugLog("job reassigned", fields) else if (new_block) rt.log("new block", fields) else rt.log("template update", fields);
         return true;
     }
     pub fn refresh(e: *Engine, source: []const u8) !void {
@@ -213,7 +213,7 @@ pub const Engine = struct {
         e.activity.confirm(j.prev, j.height - 1);
         // After grace expires clients can have discarded every assignment.
         // An unchanged GBT must still receive a new public id and clean notify.
-        if (!try e.publish(j, true, resume_work, false)) j.release();
+        if (!try e.publish(j, if (resume_work) .recovery else .template)) j.release();
     }
     fn failed(e: *Engine, err: anyerror) void {
         e.refresh_mutex.lock();
@@ -292,7 +292,7 @@ pub const Engine = struct {
         const replacement = try verified.reissue(e.nextId());
         errdefer replacement.release();
         replacement.source = "fast_timeout";
-        if (!try e.publish(replacement, true, false, false)) replacement.release();
+        if (!try e.publish(replacement, .template)) replacement.release();
     }
     fn reissueAssignments(e: *Engine) !void {
         e.refresh_mutex.lock();
@@ -306,7 +306,7 @@ pub const Engine = struct {
         replacement.peer = old.peer;
         replacement.submit_old = true;
         if (old.fast) replacement.created_ms = old.created_ms;
-        if (!try e.publish(replacement, !old.fast, false, true)) replacement.release();
+        if (!try e.publish(replacement, .reissue)) replacement.release();
     }
     fn longpollLoop(e: *Engine) void {
         while (!rt.stopping.load(.acquire)) {
@@ -380,10 +380,20 @@ pub const Engine = struct {
         const now: u32 = @intCast(@divFloor(rt.now(), 1000));
         const j = try Job.empty(e.config, e.nextId(), verified.height + 1, verified.version, bits, @max(now, min_time), min_time, hash, peer);
         errdefer j.release();
-        const published = try e.publish(j, false, false, false);
+        const published = try e.publish(j, .fast);
         if (!published) j.release();
         e.activity.record(hash, verified.height, peer, published, false);
         return published;
+    }
+};
+
+const TestNotification = struct {
+    job_id: u64 = 0,
+    clean: bool = false,
+
+    fn capture(context: *anyopaque, job: *Job, clean: bool) void {
+        const notification: *TestNotification = @ptrCast(@alignCast(context));
+        notification.* = .{ .job_id = job.id, .clean = clean };
     }
 };
 
@@ -395,6 +405,9 @@ test "unchanged GBT republishes clean work after RPC grace expires" {
     defer rpc.deinit();
     var e = Engine.init(&c, &rpc);
     defer e.deinit();
+    var notification: TestNotification = .{};
+    e.notify_context = &notification;
+    e.notify = TestNotification.capture;
     var parsed = try fixtures.template();
     defer parsed.deinit();
     try e.applyResponse(parsed.value, "test", e.failure_epoch);
@@ -405,7 +418,7 @@ test "unchanged GBT republishes clean work after RPC grace expires" {
     try std.testing.expect(e.acquire() == null);
     try e.applyResponse(parsed.value, "test", e.failure_epoch);
     try std.testing.expect(e.current.?.id != original.id);
-    try std.testing.expect(e.current.?.clean);
+    try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = true }, notification);
     try std.testing.expectEqualSlices(u8, &original.fingerprint, &e.current.?.fingerprint);
     const resumed_id = e.current.?.id;
     try e.applyResponse(parsed.value, "test", e.failure_epoch);
@@ -421,6 +434,9 @@ test "late RPC successes cannot restore readiness or reset an expired failure gr
     defer rpc.deinit();
     var e = Engine.init(&c, &rpc);
     defer e.deinit();
+    var notification: TestNotification = .{};
+    e.notify_context = &notification;
+    e.notify = TestNotification.capture;
     var parsed = try fixtures.template();
     defer parsed.deinit();
     try parsed.value.object.put(parsed.arena.allocator(), "longpollid", .{ .string = "initial" });
@@ -456,7 +472,7 @@ test "late RPC successes cannot restore readiness or reset an expired failure gr
     try std.testing.expect(e.snapshot().ready and e.snapshot().rpc);
     try std.testing.expect(e.failure_since == null);
     try std.testing.expect(e.current.?.id != original.jobId);
-    try std.testing.expect(e.current.?.clean);
+    try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = true }, notification);
     try std.testing.expectEqualStrings("late", e.longpoll_id);
 }
 
@@ -467,6 +483,9 @@ test "assignment reissues preserve targets payload ownership and fast deadline w
     defer rpc.deinit();
     var e = Engine.init(&c, &rpc);
     defer e.deinit();
+    var notification: TestNotification = .{};
+    e.notify_context = &notification;
+    e.notify = TestNotification.capture;
     var parsed = try fixtures.template();
     defer parsed.deinit();
     try e.applyResponse(parsed.value, "test", e.failure_epoch);
@@ -475,7 +494,7 @@ test "assignment reissues preserve targets payload ownership and fast deadline w
     const refreshed = e.last_refresh;
     for (0..32) |_| {
         try e.reissueAssignments();
-        try std.testing.expect(!e.current.?.clean);
+        try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = false }, notification);
         try std.testing.expect(e.current.?.parent == original);
         try std.testing.expect(e.current.?.txs == original.txs);
     }

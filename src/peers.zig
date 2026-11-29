@@ -476,16 +476,13 @@ pub const Manager = struct {
         var arena = std.heap.ArenaAllocator.init(rt.alloc);
         defer arena.deinit();
         const backup = try Backup.capture(m, arena.allocator());
+        errdefer backup.restore(m);
         const r = try m.record(endpoint.text);
         r.fixed = true;
         r.automatic = false;
         r.fixed_since = rt.now();
         m.unblacklist(endpoint.text);
-        m.saveLocked() catch |err| {
-            backup.restore(m);
-            return err;
-        };
-        m.applyRuntimeLocked();
+        try m.commitPeerChangesLocked();
     }
     pub fn remove(m: *Manager, text: []const u8) !bool {
         const endpoint = try p2p.Endpoint.parse(text, try m.config.chain());
@@ -498,21 +495,12 @@ pub const Manager = struct {
         var arena = std.heap.ArenaAllocator.init(rt.alloc);
         defer arena.deinit();
         const backup = try Backup.capture(m, arena.allocator());
+        errdefer backup.restore(m);
         r.fixed = false;
         r.automatic = false;
-        m.blacklistPeer(endpoint.text, .removed, rt.now()) catch |err| {
-            backup.restore(m);
-            return err;
-        };
-        m.saveLocked() catch |err| {
-            backup.restore(m);
-            return err;
-        };
-        m.applyRuntimeLocked();
+        try m.blacklistPeer(endpoint.text, .removed, rt.now());
+        try m.commitPeerChangesLocked();
         return true;
-    }
-    pub fn importPeers(m: *Manager, values: []const []const u8) !void {
-        _ = try m.importCounted(values);
     }
     pub fn importCounted(m: *Manager, values: []const []const u8) !ImportResult {
         if (values.len > 4096) return error.InvalidPeerImport;
@@ -528,8 +516,7 @@ pub const Manager = struct {
         m.gate.lock();
         defer m.gate.unlock();
         const backup = try Backup.capture(m, a);
-        var committed = false;
-        errdefer if (!committed) backup.restore(m);
+        errdefer backup.restore(m);
         var result: ImportResult = .{};
         var seen = std.StringHashMap(void).init(a);
         for (normalized) |text| {
@@ -551,12 +538,12 @@ pub const Manager = struct {
             try m.addRecord(text);
             result.added += 1;
         }
-        if (result.added > 0) {
-            try m.saveLocked();
-            committed = true;
-            m.applyRuntimeLocked();
-        }
+        if (result.added > 0) try m.commitPeerChangesLocked();
         return result;
+    }
+    fn commitPeerChangesLocked(m: *Manager) !void {
+        try m.saveLocked();
+        m.applyRuntimeLocked();
     }
     pub fn update(m: *Manager, patch: SettingsPatch) !void {
         m.gate.lock();
@@ -1170,16 +1157,16 @@ test "peer JSON imports merge idempotently and invalid snapshots fail closed" {
     try m.add("8.8.8.8:8333");
     (try m.record("8.8.8.8:8333")).fixed_since = 12345;
     (try m.record("8.8.8.8:8333")).wins = 7;
-    try m.importPeers(&.{ "NODE.EXAMPLE:8333", "node.example:8333" });
+    _ = try m.importCounted(&.{ "NODE.EXAMPLE:8333", "node.example:8333" });
     try std.testing.expectEqual(@as(usize, 2), m.fixedCount());
-    try m.importPeers(&.{ "8.8.8.8:8333", "node.example:8333" });
+    _ = try m.importCounted(&.{ "8.8.8.8:8333", "node.example:8333" });
     try std.testing.expectEqual(@as(i64, 12345), (try m.record("8.8.8.8:8333")).fixed_since);
     try std.testing.expectEqual(@as(u64, 7), (try m.record("8.8.8.8:8333")).wins);
     try m.add("9.9.9.9:8333");
     try std.testing.expect(try m.remove("9.9.9.9:8333"));
-    try m.importPeers(&.{"9.9.9.9:8333"});
+    _ = try m.importCounted(&.{"9.9.9.9:8333"});
     try std.testing.expect(m.blacklisted("9.9.9.9:8333") and !(try m.record("9.9.9.9:8333")).fixed);
-    const bad_import = m.importPeers(&.{ "1.1.1.1:8333", "http://invalid/path" });
+    const bad_import = m.importCounted(&.{ "1.1.1.1:8333", "http://invalid/path" });
     try std.testing.expect(if (bad_import) |_| false else |_| true);
     try std.testing.expectEqual(@as(usize, 2), m.fixedCount());
     try std.testing.expect((try m.record("8.8.8.8:8333")).fixed);
@@ -1194,7 +1181,7 @@ test "peer JSON imports merge idempotently and invalid snapshots fail closed" {
     try std.testing.expectEqual(@as(usize, 0), restored.records.items.len);
     try rt.atomicFile(m.path, "{\"version\":999}");
     try std.testing.expectError(error.InvalidPeerState, restored.load());
-    try m.importPeers(&.{"1.1.1.1:8333"});
+    _ = try m.importCounted(&.{"1.1.1.1:8333"});
     try std.testing.expect(!m.blacklisted("8.8.8.8:8333") and (try m.record("8.8.8.8:8333")).fixed and (try m.record("1.1.1.1:8333")).fixed);
 }
 
@@ -1212,7 +1199,7 @@ test "incremental peer imports enforce the combined limit and roll back failed c
     const blocked = try std.fs.path.join(rt.alloc, &.{ path, "missing", "state.json" });
     defer rt.alloc.free(blocked);
     m.path = blocked;
-    const failed = m.importPeers(&.{"1.1.1.1:8333"});
+    const failed = m.importCounted(&.{"1.1.1.1:8333"});
     try std.testing.expect(if (failed) |_| false else |_| true);
     try std.testing.expectEqual(@as(usize, 1), m.fixedCount());
     try std.testing.expect(!m.blacklisted("8.8.8.8:8333"));
@@ -1222,8 +1209,8 @@ test "incremental peer imports enforce the combined limit and roll back failed c
         const peer = try std.fmt.bufPrint(&text, "127.0.0.1:{d}", .{10000 + i});
         try m.addRecord(peer);
     }
-    try m.importPeers(&.{ "8.8.8.8:8333", "8.8.8.8:8333" });
-    try std.testing.expectError(error.FixedPeerLimit, m.importPeers(&.{"1.1.1.1:8333"}));
+    _ = try m.importCounted(&.{ "8.8.8.8:8333", "8.8.8.8:8333" });
+    try std.testing.expectError(error.FixedPeerLimit, m.importCounted(&.{"1.1.1.1:8333"}));
     try std.testing.expectEqual(@as(usize, 128), m.fixedCount());
 }
 

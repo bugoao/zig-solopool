@@ -5,10 +5,9 @@ import json
 import socket
 import time
 from pathlib import Path
-from integration import Core, Pool
+from integration import Core, Pool, ROOT, Miner, until
 from matrix_support import Evidence
 from protocol_harness import RpcProxy
-from regtest import ROOT, Miner, until
 from zmq_harness import EventPublisher
 
 ALLOWED = 0x1fffe000

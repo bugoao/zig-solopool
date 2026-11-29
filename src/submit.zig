@@ -12,7 +12,6 @@ const Candidate = struct {
     identity: metrics.Identity,
     attempts: u32 = 0,
     due: i64 = 0,
-    persisted: bool = false,
 };
 // Legacy pending files may contain a username; never use it as public identity.
 const Saved = struct { version: u32 = 1, block: []const u8, height: u32, worker: []const u8 = "", identity: metrics.Identity = .{}, attempts: u32 = 0 };
@@ -75,7 +74,7 @@ pub const Submitter = struct {
         defer rt.alloc.free(hash);
         return std.fmt.allocPrint(rt.alloc, "{s}/{s}.json", .{ if (failed) s.failed_dir else s.pending_dir, hash });
     }
-    fn persist(s: *Submitter, c: *Candidate, failed: bool) !void {
+    fn persist(s: *Submitter, c: *const Candidate, failed: bool) !void {
         const path = try s.filename(c, failed);
         defer rt.alloc.free(path);
         const hex = try btc.hex(rt.alloc, c.bytes);
@@ -83,7 +82,6 @@ pub const Submitter = struct {
         const bytes = try rt.json(rt.alloc, Saved{ .block = hex, .height = c.height, .identity = c.identity, .attempts = c.attempts });
         defer rt.alloc.free(bytes);
         try rt.atomicFile(path, bytes);
-        c.persisted = true;
     }
     fn removePending(s: *Submitter, c: *Candidate) void {
         const path = s.filename(c, false) catch return;

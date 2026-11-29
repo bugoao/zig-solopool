@@ -5,10 +5,9 @@ import argparse
 import json
 from pathlib import Path
 
-from integration import Core, Pool
+from integration import Core, Pool, ROOT, until
 from matrix_support import Evidence
 from protocol_harness import RpcProxy
-from regtest import ROOT, until
 
 
 def run(args):

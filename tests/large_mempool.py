@@ -8,10 +8,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-from integration import Core, Pool
+from integration import Core, Pool, until
 from matrix_support import Evidence
 from p2p_harness import compact
-from regtest import until
 
 # Public, deterministic fixture key (scalar 1, compressed, testnet/regtest WIF).
 FANOUT_KEY = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA"
