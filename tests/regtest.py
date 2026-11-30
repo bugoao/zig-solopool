@@ -351,8 +351,12 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
         _, invalid_hash, _, invalid_header = miner.solve(current, extra_seed=10, want_block=False)
         _, fast_hash, cb, fast_header = miner.solve(current, extra_seed=11)
         fake_peer.send("headers", b"\x01" + invalid_header + b"\x00")
+        header_received_at = time.perf_counter()
         fake_peer.send("headers", b"\x01" + fast_header + b"\x00")
-        until(lambda: public("/api/stats")["job"]["fast"], description="P2P fast job")
+        fast_job = miner.wait_job(previous_hash=fast_hash)
+        fast_job_latency_ms = (time.perf_counter() - header_received_at) * 1000
+        assert fast_job[8] is True and not fast_job[4], fast_job
+        assert public("/api/stats")["job"]["fast"]
         fast_events = [e for e in public("/api/p2p/activity")["events"] if e["hash"] == fast_hash]
         assert len(fast_events) == 1 and fast_events[0]["fast"] and not fast_events[0]["confirmed"]
         fake_peer.send("cmpctblock", fast_header + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb))
@@ -364,7 +368,7 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
         events = public("/api/p2p/activity")["events"]
         assert invalid_hash not in [e["hash"] for e in events]
         assert len([e for e in events if e["hash"] == fast_hash]) == 1
-        checked("p2p_headers_fast_job_dedup_invalid_pow_and_timeout", {"hash": fast_hash, "fallbackHeight": fallback["height"]})
+        checked("p2p_headers_fast_job_dedup_invalid_pow_and_timeout", {"hash": fast_hash, "fallbackHeight": fallback["height"], "headers_to_stratum_job_ms": round(fast_job_latency_ms, 3)})
 
         current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
         _, takeover_hash, cb, takeover_header = miner.solve(current, extra_seed=12)

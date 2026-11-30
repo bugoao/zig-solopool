@@ -515,14 +515,14 @@ pub const Peer = struct {
     }
     fn announce(p: *Peer, h: [80]u8) !void {
         if (p.stopped.load(.acquire) or rt.stopping.load(.acquire)) return;
-        if (try p.engine.fastHeader(h, p.endpoint.text)) {
+        const result = try p.engine.fastHeader(h, p.endpoint.text);
+        if (result.published) {
             p.mutex.lock();
             p.wins += 1;
             p.last_win = rt.now();
             p.mutex.unlock();
         }
-        const hash = btc.hash(&h);
-        if (p.engine.activity.contains(hash)) p.header_locator = hash;
+        if (p.engine.activity.contains(result.hash)) p.header_locator = result.hash;
     }
 };
 /// Validate every BIP152 differential index and complete prefilled transaction

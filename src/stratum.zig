@@ -685,17 +685,17 @@ const Client = struct {
         };
         c.mutex.unlock();
         if (is_block) {
-            const block = try a.job.block(h, cb);
-            c.server.submit.enqueue(block, a.job.height, .{ .agent = c.agent, .ex1 = c.ex1_hex }) catch |err| {
-                rt.alloc.free(block);
+            errdefer {
                 c.mutex.lock();
                 _ = c.seen.remove(hash);
                 c.mutex.unlock();
+            }
+            const block = try a.job.block(h, cb);
+            c.server.submit.enqueue(block, a.job.height, .{ .agent = c.agent, .ex1 = c.ex1_hex }) catch |err| {
+                rt.alloc.free(block);
                 return err;
             };
         }
-        // A consensus-valid block remains valid when the local share target is harder.
-        if (!accepted and !is_block) return c.reject(id, 23, "Low difficulty share; block submitted");
         const actual = btc.difficulty(hash);
         const elapsed: u64 = @intCast(@max(0, std.Io.Timestamp.now(rt.io, .awake).nanoseconds - started));
         c.server.stats.share(c.id, a.diff, actual, hash, is_block, elapsed);
@@ -705,6 +705,64 @@ const Client = struct {
         try c.reply(id, true);
     }
 };
+
+test "failed block assembly rolls back share deduplication for retry" {
+    const fixtures = @import("job_tests.zig");
+    var c = fixtures.setup();
+    c.difficulty.default = 1e-12;
+    var rpc = @import("rpc.zig").Rpc.init(&c);
+    defer rpc.deinit();
+    var engine = Engine.init(&c, &rpc);
+    defer engine.deinit();
+    var template = try fixtures.template();
+    defer template.deinit();
+    const job = try Job.fromGbt(&c, template.value, 1, null, "test");
+    defer job.release();
+    engine.current = job;
+    engine.verified = job.retain();
+    engine.online = true;
+    try engine.entries.append(.{ .job = job.retain() });
+    var server = Server.init(&c, &engine, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    client.name = Label.init("worker");
+    client.subscribed = true;
+    client.authorized = true;
+    try client.assignments.append(.{ .job = job.retain(), .diff = client.diff, .target = try btc.shareTarget(client.diff), .mask = 0 });
+    try client.seen.ensureTotalCapacity(1);
+
+    var extra: [8]u8 = @splat(0);
+    var coinbase_buffer: [512]u8 = undefined;
+    const coinbase = job.coinbase(client.ex1[0..c.stratum.extranonce1_size], extra[0..c.stratum.extranonce2_size], &coinbase_buffer);
+    const merkle = btc.merkle(coinbase, job.txs.branch);
+    var nonce: u32 = 0;
+    var header: [80]u8 = undefined;
+    var hash: btc.Hash = undefined;
+    while (true) : (nonce += 1) {
+        header = btc.header(job.version, job.prev, merkle, job.time, job.bits, nonce);
+        hash = btc.hash(&header);
+        if (btc.meets(hash, job.target)) break;
+    }
+
+    const extra_hex = try btc.hex(rt.alloc, extra[0..c.stratum.extranonce2_size]);
+    defer rt.alloc.free(extra_hex);
+    const time_hex = try std.fmt.allocPrint(rt.alloc, "{x:0>8}", .{job.time});
+    defer rt.alloc.free(time_hex);
+    const nonce_hex = try std.fmt.allocPrint(rt.alloc, "{x:0>8}", .{nonce});
+    defer rt.alloc.free(nonce_hex);
+    const request = try rt.json(rt.alloc, .{ "worker", job.id_text, extra_hex, time_hex, nonce_hex });
+    defer rt.alloc.free(request);
+    var parsed_request = try rt.parse(rt.alloc, request);
+    defer parsed_request.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    rt.alloc = failing.allocator();
+    defer rt.alloc = std.testing.allocator;
+    try std.testing.expectError(error.OutOfMemory, client.submitShare(.{ .integer = 1 }, parsed_request.value.array.items));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(!client.seen.contains(hash));
+}
 
 test "extranonce leasing continues beyond 4096 registered connections" {
     rt.io = std.testing.io;

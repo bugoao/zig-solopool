@@ -6,6 +6,7 @@ const Rpc = @import("rpc.zig").Rpc;
 pub const Job = @import("job.zig").Job;
 const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64) };
 const PublishMode = enum { template, recovery, fast, reissue };
+pub const FastHeaderResult = struct { hash: btc.Hash, published: bool };
 const ZmqRefresh = struct { hash: ?btc.Hash, topics: u8 };
 const LongpollRequest = struct { id: []const u8, failure_epoch: u64, gbt_generation: u64 };
 const AppliedGbt = struct {
@@ -254,8 +255,6 @@ pub const Engine = struct {
 
         var response = try e.rpc.regular("getblocktemplate", .{.{ .rules = [_][]const u8{"segwit"} }});
         defer response.deinit();
-        e.refresh_mutex.lock();
-        defer e.refresh_mutex.unlock();
         const result = rt.get(response.value, "result");
         e.mutex.lock();
         const superseded = failure_epoch == e.failure_epoch and e.gbt_generation != request_generation and
@@ -265,7 +264,21 @@ pub const Engine = struct {
             e.refresh_requested.store(true, .release);
             return true;
         }
-        try e.applyResponse(result, source, failure_epoch);
+        // Transaction parsing and job construction can be expensive for a large
+        // mempool. Keep the publication lock available to the P2P fast path.
+        const job = try e.buildJob(result, source);
+        defer job.release();
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
+        e.mutex.lock();
+        const superseded_after_build = failure_epoch == e.failure_epoch and e.gbt_generation != request_generation and
+            !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
+        e.mutex.unlock();
+        if (superseded_after_build) {
+            e.refresh_requested.store(true, .release);
+            return true;
+        }
+        try e.applyJob(job, rt.str(rt.get(result, "longpollid")), failure_epoch);
         return true;
     }
     fn buildJob(e: *Engine, result: std.json.Value, source: []const u8) !*Job {
@@ -445,7 +458,7 @@ pub const Engine = struct {
         const possible_duplicate = e.duplicateLongpollLocked(request, tip, response_id) != null;
         e.mutex.unlock();
 
-        const candidate = if (possible_duplicate) try e.buildJob(result, "longpoll") else null;
+        var candidate = if (possible_duplicate) try e.buildJob(result, "longpoll") else null;
         defer if (candidate) |job| job.release();
         if (candidate) |job| {
             e.mutex.lock();
@@ -459,6 +472,7 @@ pub const Engine = struct {
             }
         }
         try e.rpc.guard();
+        if (candidate == null) candidate = try e.buildJob(result, "longpoll");
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
         e.mutex.lock();
@@ -466,29 +480,25 @@ pub const Engine = struct {
             !std.mem.eql(u8, e.longpoll_id, id) and !std.mem.eql(u8, e.longpoll_id, response_id);
         e.mutex.unlock();
         if (superseded) return;
-        if (candidate) |job| {
-            try e.applyJob(job, response_id, request.failure_epoch);
-        } else {
-            try e.applyResponse(result, "longpoll", request.failure_epoch);
-        }
+        try e.applyJob(candidate.?, response_id, request.failure_epoch);
     }
     /// No RPC or miner socket writes in the speculative header path.
-    pub fn fastHeader(e: *Engine, h: [80]u8, peer: []const u8) !bool {
+    pub fn fastHeader(e: *Engine, h: [80]u8, peer: []const u8) !FastHeaderResult {
         const network = try e.config.chain();
         const hash = btc.hash(&h);
         const version = std.mem.readInt(u32, h[0..4], .little);
         const time = std.mem.readInt(u32, h[68..72], .little);
         const bits = std.mem.readInt(u32, h[72..76], .little);
-        const proof_target = btc.target(bits) catch return false;
+        const proof_target = btc.target(bits) catch return .{ .hash = hash, .published = false };
         const pow_limit = if (network == .regtest) (@as(u256, 1) << 255) - 1 else (@as(u256, 1) << 224) - 1;
-        if (proof_target > pow_limit or !btc.meets(hash, proof_target) or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return false;
+        if (proof_target > pow_limit or !btc.meets(hash, proof_target) or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return .{ .hash = hash, .published = false };
         e.activity.remember(hash, peer);
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
         e.mutex.lock();
         const verified = if (e.verified) |v| v.retain() else {
             e.mutex.unlock();
-            return false;
+            return .{ .hash = hash, .published = false };
         };
         const ready = e.online;
         e.mutex.unlock();
@@ -496,13 +506,13 @@ pub const Engine = struct {
         // Record a real announcement even when GBT won the race to this tip.
         if (std.mem.eql(u8, &hash, &verified.prev)) {
             e.activity.record(hash, verified.height - 1, peer, false, true);
-            return false;
+            return .{ .hash = hash, .published = false };
         }
-        if (!ready or verified.height == 0x7fffffff or !std.mem.eql(u8, h[4..36], &verified.prev) or bits != verified.bits or time < verified.min_time or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200 or !btc.meets(hash, try btc.target(bits))) return false;
-        if (network == .mainnet and @as(i32, @bitCast(version)) < 4) return false;
+        if (!ready or verified.height == 0x7fffffff or !std.mem.eql(u8, h[4..36], &verified.prev) or bits != verified.bits or time < verified.min_time or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return .{ .hash = hash, .published = false };
+        if (network == .mainnet and @as(i32, @bitCast(version)) < 4) return .{ .hash = hash, .published = false };
         if (network == .testnet or (network == .regtest and !e.config.p2p.allow_regtest_fast) or verified.required != 0 or (verified.height + 1) % 2016 == 0) {
             e.activity.record(hash, verified.height, peer, false, false);
-            return false;
+            return .{ .hash = hash, .published = false };
         }
         const min_time = @max(verified.min_time, time + 1);
         const now: u32 = @intCast(@divFloor(rt.now(), 1000));
@@ -510,7 +520,7 @@ pub const Engine = struct {
         defer j.release();
         const published = try e.publish(j, .fast, null);
         e.activity.record(hash, verified.height, peer, published, false);
-        return published;
+        return .{ .hash = hash, .published = published };
     }
 };
 
