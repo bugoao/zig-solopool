@@ -42,6 +42,7 @@ pub const Config = struct {
     }
     pub fn validate(c: *const Config) !void {
         const n = try c.chain();
+        if (n == .mainnet and !c.coinbase.segwit_commitment) return error.MainnetRequiresSegwitCommitment;
         if (c.bitcoind.rpc_url.len == 0 or (c.bitcoind.rpc_cookie_file.len == 0 and (c.bitcoind.rpc_user.len == 0 or c.bitcoind.rpc_password.len == 0))) return error.RpcCredentialsRequired;
         if (c.stratum.extranonce1_size < 1 or c.stratum.extranonce1_size > 8 or c.stratum.extranonce2_size < 1 or c.stratum.extranonce2_size > 8) return error.InvalidExtranonceSize;
         if (c.stratum.max_message_bytes < 1024 or c.stratum.max_message_bytes > 1048576 or c.stratum.send_queue_capacity < 4 or c.stratum.send_queue_capacity > 4096 or c.stratum.write_timeout_secs < 1 or c.stratum.write_timeout_secs > 300) return error.InvalidStratumLimits;
@@ -88,6 +89,27 @@ pub const Difficulty = struct {
         if (d.min <= 0 or d.max < d.min or d.max > 1e18 or d.default < d.min or d.default > d.max or d.target_time_secs < 0.1 or d.retarget_time_secs < 0.1 or d.retarget_share_burst < 2 or d.variance_percent < 0 or d.variance_percent > 90 or d.retarget_smoothing < 0.05 or d.retarget_smoothing > 1 or d.max_step_up < 1.1 or d.max_step_up_burst < d.max_step_up or d.max_step_down <= 0 or d.max_step_down >= 1) return error.InvalidDifficulty;
     }
 };
+
+test "only mainnet requires SegWit coinbase commitment in the configuration" {
+    var c: Config = .{
+        .bitcoind = .{ .rpc_user = "test", .rpc_password = "test" },
+        .coinbase = .{ .address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" },
+    };
+    try c.validate();
+    for ([_][]const u8{ "mainnet", "bitcoin" }) |name| {
+        c.network = name;
+        c.coinbase.segwit_commitment = false;
+        try std.testing.expectError(error.MainnetRequiresSegwitCommitment, c.validate());
+        c.coinbase.segwit_commitment = true;
+        try c.validate();
+    }
+    c.coinbase.address = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
+    c.coinbase.segwit_commitment = false;
+    for ([_][]const u8{ "testnet", "regtest" }) |name| {
+        c.network = name;
+        try c.validate();
+    }
+}
 
 test "legacy connection counts do not restrict config or extranonce size" {
     var c: Config = .{

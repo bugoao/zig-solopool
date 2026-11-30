@@ -12,7 +12,7 @@
 | `log_level` | `info` | 支持 `debug`、`info`、`warn`、`error`；`debug` 包含传输调试信息 |
 | `coinbase.address` | 空，必须填写 | 当前网络的固定 Bitcoin 收款地址 |
 | `coinbase.message` | `ZigSolo` | Coinbase 标记，最多 80 字节 |
-| `coinbase.segwit_commitment` | `true` | 构建 SegWit coinbase commitment |
+| `coinbase.segwit_commitment` | `true` | 构建 SegWit coinbase commitment。主网（`mainnet` 或 `bitcoin`）必须启用 |
 
 所有 worker 共享此固定收款地址。矿机用户名用于统计标签，不作为地址或账户解析；矿池不维护 worker 收益分账账户。
 

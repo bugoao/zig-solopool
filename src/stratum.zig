@@ -32,6 +32,8 @@ pub const Server = struct {
     next_extranonce: u64 = 0,
     subscriptions: usize = 0,
     listening: std.atomic.Value(bool) = .init(false),
+    // The reactor writes this and the owner reads it after joining the reactor.
+    reactor_failed: bool = false,
 
     pub fn init(c: *const Config, e: *Engine, m: *Metrics, s: *Submitter) Server {
         return .{ .config = c, .engine = e, .stats = m, .submit = s, .clients = std.AutoHashMap(u64, *Client).init(rt.alloc) };
@@ -189,8 +191,13 @@ pub const Server = struct {
         rt.alloc.destroy(c);
     }
     fn eventLoop(s: *Server) void {
-        s.runEvents() catch |err| rt.errorLog("Stratum reactor failed", .{ .reason = @errorName(err) });
+        const result = s.runEvents();
         s.listening.store(false, .release);
+        result catch |err| {
+            s.reactor_failed = true;
+            rt.stopping.store(true, .release);
+            rt.errorLog("Stratum reactor failed", .{ .reason = @errorName(err) });
+        };
         while (true) {
             s.mutex.lock();
             var it = s.clients.valueIterator();
@@ -705,6 +712,36 @@ const Client = struct {
         try c.reply(id, true);
     }
 };
+
+test "Stratum poller allocation failure requests process shutdown" {
+    const os = @import("builtin").os.tag;
+    if (os != .linux and os != .windows) return error.SkipZigTest;
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const was_stopping = rt.stopping.swap(false, .acq_rel);
+    defer rt.stopping.store(was_stopping, .release);
+
+    const config: Config = .{};
+    var failing = std.testing.FailingAllocator.init(rt.alloc, .{ .fail_index = 0 });
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    server.poller = try net.Poller.init();
+    const poller = &server.poller.?;
+    if (os == .linux) {
+        // epoll appends to the events list only once a socket is ready.
+        poller.events.allocator = failing.allocator();
+        try std.testing.expectEqual(@as(usize, 1), try net.write(poller.wake_write, "w"));
+    } else {
+        poller.afd.allocator = failing.allocator();
+    }
+
+    server.listening.store(true, .release);
+    server.eventLoop();
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(server.reactor_failed);
+    try std.testing.expect(rt.stopping.load(.acquire));
+    try std.testing.expect(!server.listening.load(.acquire));
+}
 
 test "extranonce leasing continues beyond 4096 registered connections" {
     rt.io = std.testing.io;

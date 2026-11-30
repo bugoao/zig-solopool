@@ -1,6 +1,8 @@
 .zig-cache/
 zig-out/
 tools/
+/zig-*.zip
+/zig-*.tar.xz
 data/
 artifacts/
 config.local.json

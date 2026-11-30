@@ -10,17 +10,17 @@ const PeerManager = @import("peers.zig").Manager;
 const Api = @import("api.zig").Server;
 const Zmq = @import("zmq.zig").Subscriber;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     rt.io = init.io;
     rt.alloc = init.gpa;
     try @import("shutdown.zig").install();
     defer @import("shutdown.zig").finish();
-    run(init) catch |err| {
+    return run(init) catch |err| {
         rt.errorLog("startup failed", .{ .reason = @errorName(err) });
         return err;
     };
 }
-fn run(init: std.process.Init) !void {
+fn run(init: std.process.Init) !u8 {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, rt.alloc);
     defer args.deinit();
     _ = args.next();
@@ -36,7 +36,7 @@ fn run(init: std.process.Init) !void {
             check = true;
         } else if (std.mem.eql(u8, arg, "--version")) {
             try std.Io.File.stdout().writeStreamingAll(rt.io, "zig-solopool 0.1.0 / Zig " ++ @import("builtin").zig_version_string ++ "\n");
-            return;
+            return 0;
         } else return error.UnknownArgument;
     }
     rt.log("loading config", .{ .path = path });
@@ -49,7 +49,7 @@ fn run(init: std.process.Init) !void {
     rt.setLogLevel(c.log_level);
     if (check) {
         rt.log("config valid", .{ .network = c.network, .coinbase = c.coinbase.address });
-        return;
+        return 0;
     }
     const stratum_addr = try std.Io.net.IpAddress.parse(c.stratum.listen_addr, c.stratum.listen_port);
     var api_buffer: [128]u8 = undefined;
@@ -73,6 +73,7 @@ fn run(init: std.process.Init) !void {
     var stats = Metrics.init();
     defer stats.deinit();
     try stats.load(stats_path);
+    var reactor_failed = false;
     {
         var rpc = Rpc.init(c);
         defer rpc.deinit();
@@ -95,7 +96,10 @@ fn run(init: std.process.Init) !void {
             submitter.join();
         }
         try stratum.start();
-        defer stratum.stop();
+        defer {
+            stratum.stop();
+            reactor_failed = stratum.reactor_failed;
+        }
         var peers = try PeerManager.init(c, &engine);
         defer peers.deinit();
         try peers.start();
@@ -124,4 +128,5 @@ fn run(init: std.process.Init) !void {
     }
     // Persist after every producer has joined, including an in-flight submit.
     try stats.save(stats_path);
+    return if (reactor_failed) 1 else 0;
 }
