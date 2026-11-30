@@ -1,4 +1,4 @@
-"""Deterministic real-Core regressions for late RPC successes during an outage."""
+"""Deterministic real-Core regressions for template races and RPC outages."""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ import json
 import threading
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 from integration import Core, Pool, until
@@ -14,34 +15,48 @@ from protocol_harness import RpcProxy
 from zmq_harness import EventPublisher
 
 
+class HeldResponse:
+    def __init__(self):
+        self.arrived = threading.Event()
+        self.release = threading.Event()
+        self.result = None
+
+
 class ResponseGate:
-    """Hold one successful RPC result after Core has already produced it."""
+    """Hold successful results at the proxy, independently for GBT and longpoll."""
 
     def __init__(self, rpc):
         self.rpc, self.auth = rpc, rpc.auth
         self.lock = threading.Lock()
-        self.method = None
-        self.held = threading.Event()
-        self.release = threading.Event()
+        self.armed = {}
 
-    def arm(self, method):
+    @contextmanager
+    def hold(self, method, *, longpoll=False):
+        key = (method, longpoll)
+        response = HeldResponse()
         with self.lock:
-            self.held.clear()
-            self.release.clear()
-            self.method = method
+            assert key not in self.armed
+            self.armed[key] = response
+        try:
+            yield response
+        finally:
+            with self.lock:
+                if self.armed.get(key) is response:
+                    del self.armed[key]
+            response.release.set()
 
     def __call__(self, method, *params):
         result = self.rpc(method, *params)
-        longpoll = method == "getblocktemplate" and params and params[0].get("longpollid")
+        longpoll = bool(method == "getblocktemplate" and params and params[0].get("longpollid"))
         with self.lock:
-            hold = method == self.method and not longpoll
-            if hold:
-                self.method = None
-        if hold:
-            self.held.set()
-            if not self.release.wait(15):
-                raise RuntimeError("Timed out releasing the controlled RPC response")
-        return result
+            response = self.armed.pop((method, longpoll), None)
+        if response is None:
+            return result
+        response.result = result
+        response.arrived.set()
+        if not response.release.wait(15):
+            raise RuntimeError("Timed out releasing the controlled RPC response")
+        return response.result
 
 
 def readiness(pool):
@@ -50,6 +65,137 @@ def readiness(pool):
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
         return error.code, json.load(error)
+
+
+def log_since(pool, offset):
+    with (pool.directory / "pool.log").open("rb") as log:
+        log.seek(offset)
+        return log.read().decode(errors="replace")
+
+
+def wait_for_log(pool, offset, message, *fields):
+    return until(lambda: any(message in line and all(field in line for field in fields)
+                             for line in log_since(pool, offset).splitlines()),
+                 timeout=5, description=f"{message} {' '.join(fields)}")
+
+
+def guard_calls(proxy):
+    return proxy.call_count("getblockchaininfo"), proxy.call_count("getblockhash")
+
+
+def check_template_race(core, pool, proxy, publisher, gate, evidence):
+    path = pool.directory / "pool.log"
+    for winner in ("zmq_hashblock", "longpoll"):
+        until(lambda: bool(proxy.longpoll_connections), description="armed longpoll for race")
+        offset = path.stat().st_size
+        with gate.hold("getblocktemplate", longpoll=True) as longpoll, gate.hold("getblocktemplate") as direct:
+            block = core.rpc("generatetoaddress", 1, core.payout)[0]
+            publisher.publish(bytes.fromhex(block))
+            assert longpoll.arrived.wait(5) and direct.arrived.wait(5)
+            previous = proxy.call_count("getblocktemplate", longpoll=True)
+            first, second = (direct, longpoll) if winner == "zmq_hashblock" else (longpoll, direct)
+            # Core can advance curtime between requests. Make the late result
+            # an exact duplicate so its guard bypass is deterministic.
+            second.result = first.result
+            first.release.set()
+            height = first.result["height"]
+            wait_for_log(pool, offset, "new block", f"source={winner}", f"height={height} ")
+            before = guard_calls(proxy)
+            second.release.set()
+            if winner == "zmq_hashblock":
+                wait_for_log(pool, offset, "template_refresh_skipped", "source=longpoll", "reason=identical_applied_gbt")
+                assert guard_calls(proxy) == before
+        until(lambda: proxy.call_count("getblocktemplate", longpoll=True) > previous and bool(proxy.longpoll_connections),
+              description="longpoll rearmed after race")
+
+        offset = path.stat().st_size
+        before = guard_calls(proxy), proxy.call_count("getblocktemplate")
+        publisher.publish(bytes.fromhex(block))
+        wait_for_log(pool, offset, "template_refresh_skipped", "reason=already_applied_tip")
+        publisher.publish(bytes.fromhex(core.rpc("getblock", block, 0)), topic=b"rawblock")
+        wait_for_log(pool, offset, "template_refresh_skipped", "source=zmq_rawblock", "reason=already_applied_tip")
+        assert (guard_calls(proxy), proxy.call_count("getblocktemplate")) == before
+        evidence.check(winner + "_publishes_first_and_confirmed_zmq_events_skip_all_reads")
+
+    offset = path.stat().st_size
+    with gate.hold("getblocktemplate", longpoll=True) as longpoll, gate.hold("getblockhash") as direct_guard:
+        block = core.rpc("generatetoaddress", 1, core.payout)[0]
+        publisher.publish(bytes.fromhex(block))
+        assert longpoll.arrived.wait(5) and direct_guard.arrived.wait(5)
+        before = proxy.call_count("getblocktemplate")
+        longpoll.release.set()
+        wait_for_log(pool, offset, "new block", "source=longpoll")
+        direct_guard.release.set()
+        wait_for_log(pool, offset, "template_refresh_skipped", "reason=tip_applied_during_guard")
+        assert proxy.call_count("getblocktemplate") == before
+    evidence.check("longpoll_published_during_zmq_guard_skips_followup_gbt")
+
+
+def check_same_tip_update(core, pool, proxy, publisher, gate, evidence):
+    until(lambda: bool(proxy.longpoll_connections), description="armed longpoll before transaction update")
+    offset = (pool.directory / "pool.log").stat().st_size
+    with gate.hold("getblocktemplate", longpoll=True) as longpoll, gate.hold("getblocktemplate") as direct:
+        block = core.rpc("generatetoaddress", 1, core.payout)[0]
+        publisher.publish(bytes.fromhex(block))
+        assert longpoll.arrived.wait(5) and direct.arrived.wait(5)
+        direct.release.set()
+        wait_for_log(pool, offset, "new block", "source=zmq_hashblock", "txs=0 ")
+        destination = core.wallet("getnewaddress", "race-update", "bech32")
+        txid = core.wallet("sendtoaddress", destination, 1)
+
+        def updated_template():
+            result = core.rpc("getblocktemplate", {"rules": ["segwit"]})
+            assert result["previousblockhash"] == block
+            return result if any(tx["txid"] == txid for tx in result["transactions"]) else None
+
+        longpoll.result = until(updated_template, timeout=10, description="Core rebuilds the same-tip template")
+        # Force the same cursor to exercise content verification as well as tip equality.
+        longpoll.result["longpollid"] = direct.result["longpollid"]
+        before = guard_calls(proxy)
+        longpoll.release.set()
+        wait_for_log(pool, offset, "template update", "source=longpoll", "txs=1 ")
+        assert guard_calls(proxy) == tuple(count + 1 for count in before)
+    evidence.check("same_tip_longpoll_with_changed_transactions_validates_and_publishes")
+
+
+def check_transport_recovery(core, pool, proxy, publisher, gate, evidence):
+    path = pool.directory / "pool.log"
+    until(lambda: bool(proxy.longpoll_connections), description="armed longpoll before single EOF")
+    with gate.hold("getblocktemplate", longpoll=True) as longpoll:
+        block = core.rpc("generatetoaddress", 1, core.payout)[0]
+        assert longpoll.arrived.wait(5)
+        previous = proxy.call_count("getblocktemplate", longpoll=True)
+        before = proxy.call_count("getblocktemplate")
+        offset = path.stat().st_size
+        proxy.close_before_headers("getblocktemplate", 1)
+        publisher.publish(bytes.fromhex(block))
+        wait_for_log(pool, offset, "new block", "source=zmq_hashblock")
+        assert proxy.call_count("getblocktemplate") == before + 2
+        assert readiness(pool)[0] == 200
+        logs = log_since(pool, offset)
+        assert "RPC reconnected method=getblocktemplate" in logs
+        assert "template refresh failed" not in logs
+    evidence.check("single_pre_head_close_retries_once_and_preserves_readiness")
+
+    until(lambda: proxy.call_count("getblocktemplate", longpoll=True) > previous and bool(proxy.longpoll_connections),
+          description="armed longpoll before repeated EOFs")
+    with gate.hold("getblocktemplate", longpoll=True) as longpoll:
+        block = core.rpc("generatetoaddress", 1, core.payout)[0]
+        assert longpoll.arrived.wait(5)
+        before = proxy.call_count("getblocktemplate")
+        offset = path.stat().st_size
+        proxy.close_before_headers("getblocktemplate", 20)
+        try:
+            publisher.publish(bytes.fromhex(block))
+            wait_for_log(pool, offset, "template refresh failed", "source=zmq_hashblock", "reason=HttpConnectionClosing")
+            assert readiness(pool)[0] == 503
+            assert proxy.call_count("getblocktemplate") >= before + 2
+            proxy.disconnect_longpolls()
+            wait_for_log(pool, offset, "template refresh failed", "source=longpoll")
+        finally:
+            proxy.close_before_headers("getblocktemplate", 0)
+        until(lambda: readiness(pool)[0] == 200, timeout=5, description="ordinary GBT restores readiness")
+    evidence.check("repeated_eofs_and_disconnected_longpoll_warn_and_recover")
 
 
 def run(args):
@@ -62,9 +208,12 @@ def run(args):
         publisher = EventPublisher()
         config = core.config()
         config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}",
-                                  failure_grace_ms=500, zmq_block_urls=[publisher.url])
+                                  rpc_timeout_ms=5000, failure_grace_ms=500, zmq_block_urls=[publisher.url])
         pool = Pool(args.pool, evidence.directory / "pool", config, duration=60)
         assert publisher.ready.wait(5), "controlled ZMQ publisher not connected"
+        check_template_race(core, pool, proxy, publisher, gate, evidence)
+        check_same_tip_update(core, pool, proxy, publisher, gate, evidence)
+        check_transport_recovery(core, pool, proxy, publisher, gate, evidence)
 
         for source in ("longpoll", "event"):
             miner, job = pool.miner("readiness." + source)
@@ -72,26 +221,25 @@ def run(args):
                 fields, _, _, _ = miner.solve(job, want_block=False)
                 before = pool.get("/api/stats")["job"]
                 until(lambda: bool(proxy.longpoll_connections), description="active longpoll before outage")
-                if source == "longpoll":
-                    # No ZMQ event yet: only longpoll can be checking this guard.
-                    gate.arm("getblockhash")
-                    block = core.rpc("generatetoaddress", 1, core.payout)[0]
-                else:
-                    gate.arm("getblocktemplate")
-                    block = core.rpc("getbestblockhash")
-                    publisher.publish(bytes.fromhex(block)[::-1])
-                assert gate.held.wait(5), f"{source} response did not reach the gate"
+                method = "getblockhash" if source == "longpoll" else "getblocktemplate"
+                with gate.hold(method) as response:
+                    if source == "longpoll":
+                        # No ZMQ event yet: only longpoll can be checking this guard.
+                        block = core.rpc("generatetoaddress", 1, core.payout)[0]
+                    else:
+                        # An unconfirmed notification forces an ordinary GBT at the current tip.
+                        publisher.publish(bytes(32))
+                    assert response.arrived.wait(5), f"{source} response did not reach the gate"
 
-                proxy.reject_templates.set()
-                if source == "longpoll":
-                    publisher.publish(bytes.fromhex(block)[::-1])
-                else:
-                    proxy.disconnect_longpolls()
-                until(lambda: not pool.get("/api/stats")["ready"], description="RPC outage detected")
-                status, body = readiness(pool)
-                assert status == 503 and body["ready"] is False and body["rpc"] is False, (status, body)
-                log_start = (pool.directory / "pool.log").stat().st_size
-                gate.release.set()
+                    proxy.reject_templates.set()
+                    if source == "longpoll":
+                        publisher.publish(bytes.fromhex(block))
+                    else:
+                        proxy.disconnect_longpolls()
+                    until(lambda: not pool.get("/api/stats")["ready"], description="RPC outage detected")
+                    status, body = readiness(pool)
+                    assert status == 503 and body["ready"] is False and body["rpc"] is False, (status, body)
+                    log_start = (pool.directory / "pool.log").stat().st_size
 
                 def discarded():
                     status, body = readiness(pool)
@@ -99,9 +247,7 @@ def run(args):
                     snapshot = pool.get("/api/stats")["job"]
                     assert snapshot["jobId"] == before["jobId"], (source, before, snapshot)
                     assert snapshot["lastRefreshMs"] == before["lastRefreshMs"], (source, before, snapshot)
-                    with (pool.directory / "pool.log").open("rb") as log:
-                        log.seek(log_start)
-                        return b"template_response_superseded" in log.read()
+                    return "template_response_superseded" in log_since(pool, log_start)
 
                 # Wait for explicit processing of the held result, not a sleep
                 # that might finish before the receiving thread is scheduled.
@@ -121,13 +267,10 @@ def run(args):
                 assert status == 200 and body["ready"] is True and body["rpc"] is True, (status, body)
                 evidence.check(source + "_fresh_request_recovers_after_grace")
             finally:
-                gate.release.set()
                 miner.close()
     except Exception as error:
         return 0 if evidence.finish(error) else 1
     finally:
-        if gate:
-            gate.release.set()
         if pool:
             pool.close()
         if proxy:

@@ -6,6 +6,7 @@ import json
 import socket
 import struct
 import threading
+from collections import Counter
 
 from integration import sha256d
 
@@ -16,6 +17,8 @@ class RpcProxy:
         self.reject_templates = threading.Event()
         self.count_lock = threading.Lock()
         self.regular_gbt_calls = 0
+        self.calls = Counter()
+        self.close_reads = Counter()
         self.longpoll_connections = set()
         self.template_transform = None
         self.submit_result = None
@@ -37,7 +40,15 @@ class RpcProxy:
                 method = request["method"]
                 params = request.get("params", [])
                 is_submit = method == "submitblock"
-                is_longpoll = method == "getblocktemplate" and params and isinstance(params[0], dict) and params[0].get("longpollid")
+                is_longpoll = bool(method == "getblocktemplate" and params and isinstance(params[0], dict) and params[0].get("longpollid"))
+                with proxy.count_lock:
+                    proxy.calls[method, is_longpoll] += 1
+                    disconnect = not is_longpoll and proxy.close_reads[method] > 0
+                    if disconnect:
+                        proxy.close_reads[method] -= 1
+                if disconnect:
+                    self.close_connection = True
+                    return
                 try:
                     if is_submit:
                         proxy.submit_started.set()
@@ -95,6 +106,14 @@ class RpcProxy:
                 stream.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def close_before_headers(self, method, count):
+        with self.count_lock:
+            self.close_reads[method] = count
+
+    def call_count(self, method, *, longpoll=False):
+        with self.count_lock:
+            return self.calls[method, longpoll]
 
 
 class LocalPeer:

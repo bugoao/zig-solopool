@@ -6,6 +6,20 @@ const Rpc = @import("rpc.zig").Rpc;
 pub const Job = @import("job.zig").Job;
 const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64) };
 const PublishMode = enum { template, recovery, fast, reissue };
+const ZmqRefresh = struct { hash: ?btc.Hash, topics: u8 };
+const LongpollRequest = struct { id: []const u8, failure_epoch: u64, gbt_generation: u64 };
+const AppliedGbt = struct {
+    prev: btc.Hash,
+    fingerprint: btc.Hash,
+    height: u32,
+    submit_old: bool,
+    from_longpoll: bool,
+
+    fn matches(known: AppliedGbt, job: *const Job) bool {
+        return known.height == job.height and known.submit_old == job.submit_old and
+            std.mem.eql(u8, &known.fingerprint, &job.fingerprint);
+    }
+};
 pub const Snapshot = struct { ready: bool, rpc: bool, height: u32, jobId: u64, source: []const u8, transactions: usize, transactionBytes: usize, retainedJobs: usize, retainedBytes: usize, networkDifficulty: f64, fast: bool, lastRefreshMs: i64, epoch: u64 };
 pub const Engine = struct {
     config: *const Config,
@@ -18,6 +32,8 @@ pub const Engine = struct {
     verified: ?*Job = null,
     counter: std.atomic.Value(u64) = .init(0),
     epoch: u64 = 0,
+    gbt_generation: u64 = 0,
+    applied_gbt: ?AppliedGbt = null,
     failure_epoch: u64 = 0,
     online: bool = false,
     failure_since: ?i64 = null,
@@ -26,8 +42,7 @@ pub const Engine = struct {
     notify: ?*const fn (*anyopaque, *Job, bool) void = null,
     refresh_requested: std.atomic.Value(bool) = .init(false),
     assignment_refresh_requested: std.atomic.Value(bool) = .init(false),
-    // Coalesce notifications while preserving the topic that triggered refresh.
-    zmq_requested: std.atomic.Value(u8) = .init(0),
+    zmq_requested: ?ZmqRefresh = null,
     zmq_notifications: std.atomic.Value(u64) = .init(0),
     activity: @import("activity.zig").Feed = .{},
     longpoll: ?std.Thread = null,
@@ -46,6 +61,21 @@ pub const Engine = struct {
     }
     pub fn nextId(e: *Engine) u64 {
         return e.counter.fetchAdd(1, .monotonic) + 1;
+    }
+    pub fn requestZmqRefresh(e: *Engine, hash: btc.Hash, rawblock: bool) void {
+        _ = e.zmq_notifications.fetchAdd(1, .monotonic);
+        const topic: u8 = if (rawblock) 2 else 1;
+        e.mutex.lock();
+        defer e.mutex.unlock();
+        if (e.zmq_requested) |*pending| {
+            pending.topics |= topic;
+            // When distinct tips were announced, fetch Core's current tip.
+            if (pending.hash) |prior| {
+                if (!std.mem.eql(u8, &prior, &hash)) pending.hash = null;
+            }
+        } else {
+            e.zmq_requested = .{ .hash = hash, .topics = topic };
+        }
     }
     pub fn acquire(e: *Engine) ?*Job {
         e.mutex.lock();
@@ -104,11 +134,15 @@ pub const Engine = struct {
             old.job.release();
         }
     }
-    /// Caller holds refresh_mutex; takes ownership only on successful publication.
-    fn publish(e: *Engine, j: *Job, mode: PublishMode) !bool {
+    /// Caller holds refresh_mutex. Takes ownership of the longpoll ID on success,
+    /// even when the candidate does not change active work.
+    fn publish(e: *Engine, j: *Job, mode: PublishMode, longpoll_id: ?[]const u8) !bool {
         e.mutex.lock();
         if (e.current) |old| {
-            if ((mode == .template or mode == .fast) and std.mem.eql(u8, &old.fingerprint, &j.fingerprint)) {
+            if ((mode == .template or mode == .fast) and old.fast == j.fast and
+                std.mem.eql(u8, &old.fingerprint, &j.fingerprint))
+            {
+                if (longpoll_id) |id| e.recordGbtLocked(j, id, true);
                 e.mutex.unlock();
                 return false;
             }
@@ -117,6 +151,7 @@ pub const Engine = struct {
                 return false;
             }
             if (mode == .template and old.fast and j.height < old.height and rt.mono() - old.created_ms < e.config.bitcoind.p2p_fast_job_timeout_ms) {
+                if (longpoll_id) |id| e.recordGbtLocked(j, id, false);
                 e.mutex.unlock();
                 return false;
             }
@@ -131,7 +166,7 @@ pub const Engine = struct {
         for (e.entries.items) |*entry| {
             entry.expires = @min(entry.expires, expires);
         }
-        e.entries.appendAssumeCapacity(.{ .job = j });
+        e.entries.appendAssumeCapacity(.{ .job = j.retain() });
         e.current = j;
         e.epoch += 1;
         e.pruneLocked();
@@ -139,6 +174,7 @@ pub const Engine = struct {
             if (e.verified) |old| old.release();
             e.verified = j.retain();
         }
+        if (longpoll_id) |id| e.recordGbtLocked(j, id, true);
         const hook = e.notify;
         const context = e.notify_context;
         e.mutex.unlock();
@@ -159,63 +195,113 @@ pub const Engine = struct {
         if (mode == .reissue) rt.debugLog("job reassigned", fields) else if (new_block) rt.log("new block", fields) else rt.log("template update", fields);
         return true;
     }
+    fn recordGbtLocked(e: *Engine, j: *const Job, id: []const u8, applied: bool) void {
+        const same_revision = if (e.applied_gbt) |known|
+            e.online and std.mem.eql(u8, id, e.longpoll_id) and known.matches(j)
+        else
+            false;
+        if (e.longpoll_id.len > 0) rt.alloc.free(e.longpoll_id);
+        e.longpoll_id = id;
+        e.online = true;
+        e.failure_since = null;
+        e.last_refresh = rt.now();
+        // A valid response behind a fast job can advance the longpoll cursor,
+        // but cannot serve as proof that its work is already active.
+        if (!applied) {
+            e.applied_gbt = null;
+        } else if (!same_revision) {
+            e.gbt_generation += 1;
+            e.applied_gbt = .{
+                .prev = j.prev,
+                .fingerprint = j.fingerprint,
+                .height = j.height,
+                .submit_old = j.submit_old,
+                .from_longpoll = std.mem.eql(u8, j.source, "longpoll"),
+            };
+        }
+    }
+    fn appliedTipLocked(e: *Engine, tip: ?btc.Hash) bool {
+        const hash = tip orelse return false;
+        const applied = e.applied_gbt orelse return false;
+        const current = e.current orelse return false;
+        return e.online and !current.fast and std.mem.eql(u8, &hash, &applied.prev) and
+            std.mem.eql(u8, &hash, &current.prev);
+    }
     pub fn refresh(e: *Engine, source: []const u8) !void {
+        _ = try e.refreshFromRpc(source, null);
+    }
+    fn refreshFromRpc(e: *Engine, source: []const u8, zmq_tip: ?btc.Hash) !bool {
         e.rpc_refresh_mutex.lock();
         defer e.rpc_refresh_mutex.unlock();
         e.mutex.lock();
-        const request_epoch = e.epoch;
         const failure_epoch = e.failure_epoch;
+        const skip = e.appliedTipLocked(zmq_tip);
         e.mutex.unlock();
+        if (skip) {
+            rt.debugLog("template_refresh_skipped", .{ .source = source, .reason = "already_applied_tip" });
+            return false;
+        }
+
         try e.rpc.guard();
+        e.mutex.lock();
+        const skip_after_guard = failure_epoch == e.failure_epoch and e.appliedTipLocked(zmq_tip);
+        const request_generation = e.gbt_generation;
+        e.mutex.unlock();
+        if (skip_after_guard) {
+            rt.debugLog("template_refresh_skipped", .{ .source = source, .reason = "tip_applied_during_guard" });
+            return false;
+        }
+
         var response = try e.rpc.regular("getblocktemplate", .{.{ .rules = [_][]const u8{"segwit"} }});
         defer response.deinit();
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
         const result = rt.get(response.value, "result");
         e.mutex.lock();
-        const superseded = e.epoch != request_epoch and !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
+        const superseded = failure_epoch == e.failure_epoch and e.gbt_generation != request_generation and
+            !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
         e.mutex.unlock();
         if (superseded) {
             e.refresh_requested.store(true, .release);
-            return;
+            return true;
         }
         try e.applyResponse(result, source, failure_epoch);
+        return true;
     }
-    /// Caller holds refresh_mutex, serializing publication with failed().
-    fn applyResponse(e: *Engine, result: std.json.Value, source: []const u8, failure_epoch: u64) !void {
+    fn buildJob(e: *Engine, result: std.json.Value, source: []const u8) !*Job {
         e.mutex.lock();
         const reuse = if (e.verified) |v| v.txs.retain() else null;
         e.mutex.unlock();
         defer if (reuse) |v| v.release();
-        const j = try Job.fromGbt(e.config, result, e.nextId(), reuse, source);
-        errdefer j.release();
-        const lp = rt.str(rt.get(result, "longpollid"));
-        const lp_copy = try rt.alloc.dupe(u8, lp);
+        return Job.fromGbt(e.config, result, e.nextId(), reuse, source);
+    }
+    fn applyResponse(e: *Engine, result: std.json.Value, source: []const u8, failure_epoch: u64) !void {
+        const job = try e.buildJob(result, source);
+        defer job.release();
+        try e.applyJob(job, rt.str(rt.get(result, "longpollid")), failure_epoch);
+    }
+    /// Caller holds refresh_mutex, serializing publication with failed().
+    fn applyJob(e: *Engine, j: *Job, lp: []const u8, failure_epoch: u64) !void {
         e.mutex.lock();
         if (failure_epoch != e.failure_epoch) {
             const current_failure_epoch = e.failure_epoch;
             e.mutex.unlock();
-            rt.alloc.free(lp_copy);
-            j.release();
             // Only a request started after the latest failure may restore
             // readiness or restart the grace period for existing assignments.
             e.refresh_requested.store(true, .release);
-            rt.debugLog("template_response_superseded", .{ .source = source, .request_failure_epoch = failure_epoch, .failure_epoch = current_failure_epoch });
+            rt.debugLog("template_response_superseded", .{ .source = j.source, .request_failure_epoch = failure_epoch, .failure_epoch = current_failure_epoch });
             return;
         }
         const resume_work = e.current != null and !e.availableLocked();
-        if (e.longpoll_id.len > 0) rt.alloc.free(e.longpoll_id);
-        e.longpoll_id = lp_copy;
-        e.online = true;
-        e.failure_since = null;
-        e.last_refresh = rt.now();
         e.mutex.unlock();
+        const lp_copy = if (lp.len > 0) try rt.alloc.dupe(u8, lp) else "";
+        errdefer if (lp_copy.len > 0) rt.alloc.free(lp_copy);
         e.activity.confirm(j.prev, j.height - 1);
         // After grace expires clients can have discarded every assignment.
         // An unchanged GBT must still receive a new public id and clean notify.
-        if (!try e.publish(j, if (resume_work) .recovery else .template)) j.release();
+        _ = try e.publish(j, if (resume_work) .recovery else .template, lp_copy);
     }
-    fn failed(e: *Engine, err: anyerror) void {
+    fn failed(e: *Engine, source: []const u8, err: anyerror) void {
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
         e.mutex.lock();
@@ -225,7 +311,7 @@ pub const Engine = struct {
         const permanent = !(err == error.RpcTimeout or err == error.RpcHttpError or err == error.RpcRejected or err == error.ConnectionRefused or err == error.ConnectionResetByPeer or err == error.ConnectionTimedOut or err == error.HttpConnectionClosing or err == error.ReadFailed or err == error.UnexpectedEndOfStream);
         if (permanent) e.failure_since = rt.mono() - e.config.bitcoind.failure_grace_ms;
         e.mutex.unlock();
-        rt.warn("template refresh failed", .{ .reason = @errorName(err) });
+        rt.warn("template refresh failed", .{ .source = source, .reason = @errorName(err) });
     }
     pub fn start(e: *Engine) !void {
         try e.refresh("startup");
@@ -250,22 +336,28 @@ pub const Engine = struct {
             e.pruneLocked();
             const fast = if (e.current) |j| j.fast else false;
             const fast_expired = fast and rt.mono() - e.current.?.created_ms >= e.config.bitcoind.p2p_fast_job_timeout_ms;
+            const zmq = e.zmq_requested;
+            e.zmq_requested = null;
             e.mutex.unlock();
             const requested = e.refresh_requested.swap(false, .acq_rel);
             const assignments = e.assignment_refresh_requested.swap(false, .acq_rel);
-            const zmq = e.zmq_requested.swap(0, .acq_rel);
-            if (fast_expired) e.fallback() catch |err| e.failed(err);
+            if (fast_expired) e.fallback() catch |err| e.failed("fast_timeout", err);
             const retry_due = if (retry_at) |due| rt.mono() >= due else false;
-            if (requested or zmq != 0 or fast_expired or retry_due) {
-                e.refresh(if (zmq & 1 != 0) "zmq_hashblock" else if (zmq & 2 != 0) "zmq_rawblock" else if (fast_expired) "fast_timeout" else if (retry_due) "rpc_retry" else "event") catch |err| {
-                    e.failed(err);
+            const independent_refresh = requested or fast_expired or retry_due;
+            if (independent_refresh or zmq != null) {
+                const source = if (zmq) |event| (if (event.topics & 1 != 0) "zmq_hashblock" else "zmq_rawblock") else if (fast_expired) "fast_timeout" else if (retry_due) "rpc_retry" else "event";
+                const zmq_tip = if (!independent_refresh and zmq != null) zmq.?.hash else null;
+                const refreshed = e.refreshFromRpc(source, zmq_tip) catch |err| {
+                    e.failed(source, err);
                     retry_at = rt.mono() + retry_delay;
                     retry_delay = @min(retry_delay * 2, 5000);
                     rt.sleep(50);
                     continue;
                 };
-                retry_at = null;
-                retry_delay = 250;
+                if (refreshed) {
+                    retry_at = null;
+                    retry_delay = 250;
+                }
             }
             if (assignments) e.reissueAssignments() catch |err| rt.warn("assignment reissue failed", .{ .reason = @errorName(err) });
             rt.sleep(50);
@@ -290,9 +382,9 @@ pub const Engine = struct {
         e.mutex.unlock();
         defer verified.release();
         const replacement = try verified.reissue(e.nextId());
-        errdefer replacement.release();
+        defer replacement.release();
         replacement.source = "fast_timeout";
-        if (!try e.publish(replacement, .template)) replacement.release();
+        _ = try e.publish(replacement, .template, null);
     }
     fn reissueAssignments(e: *Engine) !void {
         e.refresh_mutex.lock();
@@ -300,19 +392,19 @@ pub const Engine = struct {
         const old = e.acquire() orelse return;
         defer old.release();
         const replacement = try old.reissue(e.nextId());
-        errdefer replacement.release();
+        defer replacement.release();
         replacement.source = "vardiff";
         replacement.fast = old.fast;
         replacement.peer = old.peer;
         replacement.submit_old = true;
         if (old.fast) replacement.created_ms = old.created_ms;
-        if (!try e.publish(replacement, .reissue)) replacement.release();
+        _ = try e.publish(replacement, .reissue, null);
     }
     fn longpollLoop(e: *Engine) void {
         while (!rt.stopping.load(.acquire)) {
             e.longpollOnce() catch |err| {
                 if (!rt.stopping.load(.acquire)) {
-                    e.failed(err);
+                    e.failed("longpoll", err);
                     e.refresh_requested.store(true, .release);
                 }
                 rt.sleep(200);
@@ -320,11 +412,22 @@ pub const Engine = struct {
         }
     }
 
+    fn duplicateLongpollLocked(e: *Engine, request: LongpollRequest, tip: ?btc.Hash, response_id: []const u8) ?AppliedGbt {
+        if (request.failure_epoch != e.failure_epoch or request.gbt_generation == e.gbt_generation or
+            std.mem.eql(u8, request.id, e.longpoll_id) or !std.mem.eql(u8, response_id, e.longpoll_id) or
+            !e.appliedTipLocked(tip)) return null;
+        const applied = e.applied_gbt.?;
+        return if (applied.from_longpoll) null else applied;
+    }
     fn longpollOnce(e: *Engine) !void {
         const request = blk: {
             e.mutex.lock();
             defer e.mutex.unlock();
-            break :blk .{ .id = try rt.alloc.dupe(u8, if (e.online) e.longpoll_id else ""), .failure_epoch = e.failure_epoch };
+            break :blk LongpollRequest{
+                .id = try rt.alloc.dupe(u8, if (e.online) e.longpoll_id else ""),
+                .failure_epoch = e.failure_epoch,
+                .gbt_generation = e.gbt_generation,
+            };
         };
         const id = request.id;
         defer rt.alloc.free(id);
@@ -335,14 +438,39 @@ pub const Engine = struct {
         var response = try e.rpc.longpoll(.{.{ .rules = [_][]const u8{"segwit"}, .longpollid = id }});
         defer response.deinit();
         if (rt.stopping.load(.acquire)) return;
+        const result = rt.get(response.value, "result");
+        const response_id = rt.str(rt.get(result, "longpollid"));
+        const tip: ?btc.Hash = btc.hashFromDisplay(rt.str(rt.get(result, "previousblockhash"))) catch null;
+        e.mutex.lock();
+        const possible_duplicate = e.duplicateLongpollLocked(request, tip, response_id) != null;
+        e.mutex.unlock();
+
+        const candidate = if (possible_duplicate) try e.buildJob(result, "longpoll") else null;
+        defer if (candidate) |job| job.release();
+        if (candidate) |job| {
+            e.mutex.lock();
+            const applied = e.duplicateLongpollLocked(request, tip, response_id);
+            e.mutex.unlock();
+            if (applied) |known| {
+                if (known.matches(job)) {
+                    rt.debugLog("template_refresh_skipped", .{ .source = "longpoll", .reason = "identical_applied_gbt" });
+                    return;
+                }
+            }
+        }
         try e.rpc.guard();
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
-        const result = rt.get(response.value, "result");
         e.mutex.lock();
-        const superseded = !std.mem.eql(u8, e.longpoll_id, id) and !std.mem.eql(u8, e.longpoll_id, rt.str(rt.get(result, "longpollid")));
+        const superseded = request.failure_epoch == e.failure_epoch and
+            !std.mem.eql(u8, e.longpoll_id, id) and !std.mem.eql(u8, e.longpoll_id, response_id);
         e.mutex.unlock();
-        if (!superseded) try e.applyResponse(result, "longpoll", request.failure_epoch);
+        if (superseded) return;
+        if (candidate) |job| {
+            try e.applyJob(job, response_id, request.failure_epoch);
+        } else {
+            try e.applyResponse(result, "longpoll", request.failure_epoch);
+        }
     }
     /// No RPC or miner socket writes in the speculative header path.
     pub fn fastHeader(e: *Engine, h: [80]u8, peer: []const u8) !bool {
@@ -379,9 +507,8 @@ pub const Engine = struct {
         const min_time = @max(verified.min_time, time + 1);
         const now: u32 = @intCast(@divFloor(rt.now(), 1000));
         const j = try Job.empty(e.config, e.nextId(), verified.height + 1, verified.version, bits, @max(now, min_time), min_time, hash, peer);
-        errdefer j.release();
-        const published = try e.publish(j, .fast);
-        if (!published) j.release();
+        defer j.release();
+        const published = try e.publish(j, .fast, null);
         e.activity.record(hash, verified.height, peer, published, false);
         return published;
     }
@@ -426,6 +553,42 @@ test "unchanged GBT republishes clean work after RPC grace expires" {
     try std.testing.expectEqual(@as(u64, 2), e.epoch);
 }
 
+test "ZMQ dedup requires an applied GBT and an unambiguous notification" {
+    const fixtures = @import("job_tests.zig");
+    const c = fixtures.setup();
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+
+    const full = try e.buildJob(parsed.value, "longpoll");
+    defer full.release();
+    const fast = try Job.empty(&c, e.nextId(), full.height, full.version, full.bits, full.time, full.min_time, full.prev, "peer");
+    defer fast.release();
+    try std.testing.expectEqual(full.fingerprint, fast.fingerprint);
+    try std.testing.expect(try e.publish(fast, .fast, null));
+
+    e.requestZmqRefresh(full.prev, false);
+    e.requestZmqRefresh(full.prev, true);
+    try std.testing.expectEqual(@as(u8, 3), e.zmq_requested.?.topics);
+    try std.testing.expect(!e.appliedTipLocked(e.zmq_requested.?.hash));
+    try e.applyResponse(parsed.value, "longpoll", e.failure_epoch);
+    try std.testing.expect(e.appliedTipLocked(e.zmq_requested.?.hash));
+    try std.testing.expect(!e.current.?.fast);
+    const generation = e.gbt_generation;
+    try e.applyResponse(parsed.value, "event", e.failure_epoch);
+    try std.testing.expectEqual(generation, e.gbt_generation);
+
+    e.requestZmqRefresh(@splat(2), false);
+    e.requestZmqRefresh(full.prev, true);
+    try std.testing.expect(!e.appliedTipLocked(e.zmq_requested.?.hash));
+    try std.testing.expectEqual(@as(u64, 4), e.zmq_notifications.load(.monotonic));
+    e.online = false;
+    try std.testing.expect(!e.appliedTipLocked(full.prev));
+}
+
 test "late RPC successes cannot restore readiness or reset an expired failure grace" {
     const fixtures = @import("job_tests.zig");
     var c = fixtures.setup();
@@ -443,7 +606,7 @@ test "late RPC successes cannot restore readiness or reset an expired failure gr
     try e.applyResponse(parsed.value, "startup", e.failure_epoch);
     const original = e.snapshot();
     const in_flight_epoch = e.failure_epoch;
-    e.failed(error.HttpConnectionClosing);
+    e.failed("event", error.HttpConnectionClosing);
     e.failure_since = rt.mono() - 501;
     const failure_since = e.failure_since;
     try parsed.value.object.put(parsed.arena.allocator(), "height", .{ .integer = 103 });
@@ -464,7 +627,7 @@ test "late RPC successes cannot restore readiness or reset an expired failure gr
     // A second failure also invalidates requests started after the first one,
     // while preserving the start of the original grace interval.
     const retry_epoch = e.failure_epoch;
-    e.failed(error.RpcHttpError);
+    e.failed("event", error.RpcHttpError);
     try e.applyResponse(parsed.value, "rpc_retry", retry_epoch);
     try std.testing.expect(!e.snapshot().ready);
     try std.testing.expectEqual(failure_since, e.failure_since);

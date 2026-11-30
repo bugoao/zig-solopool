@@ -280,6 +280,54 @@ def check_mining(pool, core, miner, benchmark_shares, evidence):
     return fields
 
 
+def check_fast_job_submission(pool, core, peer, checked):
+    rpc = core.rpc
+    tip = rpc("getbestblockhash")
+    tip_height = rpc("getblockcount")
+    miner, parent_job = pool.miner("fast-job.worker")
+    with closing(miner):
+        assert Miner.previous_hash(parent_job) == tip, parent_job
+        _, parent_hash, parent_coinbase, parent_header = miner.solve(parent_job, extra_seed=41)
+        peer.send("headers", b"\x01" + parent_header + b"\x00")
+
+        fast_job = miner.wait_job(previous_hash=parent_hash)
+        assert fast_job[8] is True and not fast_job[4], fast_job
+        active = pool.get("/api/stats")["job"]
+        assert active["fast"] and active["jobId"] == int(fast_job[0], 16), active
+
+        share, share_hash, _, _ = miner.solve(fast_job, extra_seed=42, want_block=False)
+        response = miner.request("mining.submit", share)
+        assert response["result"] is True and response["error"] is None, response
+
+        solution, child_hash, child_coinbase, child_header = miner.solve(fast_job, extra_seed=43)
+        response = miner.request("mining.submit", solution)
+        assert response["result"] is True and response["error"] is None, response
+        pending = pool.data_dir / "pending-blocks" / f"{child_hash}.json"
+        failed = pool.data_dir / "failed-blocks" / pending.name
+        until(pending.is_file, timeout=5, description="P2P fast-job child queued while Core lacks the parent")
+        saved = json.loads(pending.read_text(encoding="utf-8"))
+        assert saved["attempts"] >= 1 and saved["height"] == tip_height + 2, saved
+        assert bytes.fromhex(saved["block"]) == child_header + b"\x01" + child_coinbase
+        queued = next(row for row in pool.get("/api/blocks") if row["hash"] == child_hash)
+        assert queued["accepted"] is False and queued["result"] in {"prev-blk-not-found", "inconclusive"}, queued
+        assert rpc("getbestblockhash") == tip and not failed.exists()
+
+        # Submit only the parent here. The pool must retry the child itself.
+        parent = parent_header + b"\x01" + witness_coinbase(parent_coinbase)
+        assert rpc("submitblock", parent.hex()) is None
+        until(lambda: rpc("getbestblockhash") == child_hash and not pending.exists(),
+              description="Core accepts the retried P2P fast-job child")
+        assert not failed.exists()
+        block = rpc("getblock", child_hash, 2)
+        assert block["previousblockhash"] == parent_hash and len(block["tx"]) == 1, block
+        assert block["tx"][0]["vout"][0]["scriptPubKey"]["address"] == core.payout
+        checked("p2p_fast_clean_job_accepts_share_and_retries_child_after_parent",
+                {"parentHash": parent_hash, "childHash": child_hash, "shareHash": share_hash,
+                 "height": block["height"], "attemptsBeforeParent": saved["attempts"],
+                 "resultBeforeParent": queued["result"]})
+    return child_hash
+
+
 def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
     rpc, payout, public = core.rpc, core.payout, pool.get
     announced_hash = rpc("generatetoaddress", 1, payout)[0]
@@ -329,7 +377,8 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
         until(lambda: not public("/api/stats")["job"]["fast"], description="GBT full job")
         checked("p2p_compact_block_and_authoritative_gbt_takeover", {"hash": takeover_hash})
 
-        current = miner.wait_job(previous_hash=takeover_hash, job_id=public("/api/stats")["job"]["jobId"])
+        tip = check_fast_job_submission(pool, core, fake_peer, checked)
+        current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
         _, malformed_hash, cb, malformed_header = miner.solve(current, extra_seed=13)
         fake_peer.send("cmpctblock", malformed_header + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb)[:-2])
         until(lambda: any(p["peer"] == fake_peer.endpoint and p["state"] == "failed" for p in manage("peers")), description="malformed compact block disconnect")
@@ -412,7 +461,7 @@ def run(args):
 
             config = core.config()
             config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", failure_grace_ms=500,
-                                     p2p_fast_job_timeout_ms=1000, zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
+                                     p2p_fast_job_timeout_ms=5000, zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
                                      p2p_fast_peer=f"127.0.0.1:{core.p2p_port}")
             config["stratum"].update(extranonce1_size=4, extranonce2_size=8, idle_timeout_secs=180, max_connections=1,
                                      public_url="stratum+tcp://private-pool.example.invalid:3333")

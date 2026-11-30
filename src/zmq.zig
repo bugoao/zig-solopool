@@ -114,18 +114,19 @@ const Listener = struct {
                 if (topic == .hashblock) {
                     // Core publishes hashblock in display order (big endian).
                     @memcpy(&notification_hash, frame.payload[0..32]);
+                    std.mem.reverse(u8, &notification_hash);
                 } else {
                     notification_hash = btc.hash(frame.payload[0..80]);
-                    std.mem.reverse(u8, &notification_hash);
                 }
             }
             if (complete) {
                 _ = l.received.fetchAdd(1, .monotonic);
-                _ = l.engine.zmq_notifications.fetchAdd(1, .monotonic);
-                _ = l.engine.zmq_requested.fetchOr(if (topic == .hashblock) 1 else 2, .release);
+                l.engine.requestZmqRefresh(notification_hash, topic == .rawblock);
+                var displayed = notification_hash;
+                std.mem.reverse(u8, &displayed);
                 rt.log("ZMQ block notification received", .{
                     .source = if (topic == .hashblock) "zmq_hashblock" else "zmq_rawblock",
-                    .hash = rt.fmt("{x}", .{&notification_hash}),
+                    .hash = rt.fmt("{x}", .{&displayed}),
                 });
             }
         }

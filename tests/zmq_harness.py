@@ -183,10 +183,10 @@ class EventPublisher:
                 self.ready.clear()
                 stream.close()
 
-    def publish(self, block_hash):
+    def publish(self, payload, *, topic=b"hashblock"):
         assert self.ready.wait(5), "event PUB not connected"
         with self.lock:
-            self.stream.sendall(frame(1, b"hashblock") + frame(1, block_hash) + frame(0, struct.pack("<I", self.sequence)))
+            self.stream.sendall(frame(1, topic) + frame(1, payload) + frame(0, struct.pack("<I", self.sequence)))
             self.sequence = (self.sequence + 1) & 0xffffffff
 
     def close(self):

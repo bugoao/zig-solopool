@@ -4,12 +4,18 @@ const Config = @import("config.zig").Config;
 pub const Rpc = struct {
     config: *const Config,
     client: std.http.Client,
+    fresh_client: std.http.Client,
     chain_logged: std.atomic.Value(bool) = .init(false),
     pub fn init(config: *const Config) Rpc {
-        return .{ .config = config, .client = .{ .allocator = rt.alloc, .io = rt.io } };
+        return .{
+            .config = config,
+            .client = .{ .allocator = rt.alloc, .io = rt.io },
+            .fresh_client = .{ .allocator = rt.alloc, .io = rt.io, .connection_pool = .{ .free_size = 0 } },
+        };
     }
     pub fn deinit(r: *Rpc) void {
         r.client.deinit();
+        r.fresh_client.deinit();
     }
     fn wait(ms: ?i64) void {
         const deadline = if (ms) |value| rt.mono() + value else std.math.maxInt(i64);
@@ -17,24 +23,38 @@ pub const Rpc = struct {
             return;
         };
     }
-    fn fetch(r: *Rpc, payload: []const u8, auth: []const u8, writer: *std.Io.Writer) anyerror!std.http.Client.FetchResult {
+    fn fetch(r: *Rpc, method: []const u8, longpoll_request: bool, payload: []const u8, auth: []const u8, writer: *std.Io.Writer) anyerror!std.http.Client.FetchResult {
+        const client = if (longpoll_request) &r.fresh_client else &r.client;
+        return r.fetchOnce(client, !longpoll_request, payload, auth, writer) catch |err| {
+            // An EOF before the response head leaves the writer empty. Retry
+            // only these reads, inside the original request's timeout race.
+            if (err != error.HttpConnectionClosing or longpoll_request or
+                !(std.mem.eql(u8, method, "getblockchaininfo") or
+                    std.mem.eql(u8, method, "getblockhash") or
+                    std.mem.eql(u8, method, "getblocktemplate"))) return err;
+            const result = try r.fetchOnce(&r.fresh_client, false, payload, auth, writer);
+            rt.debugLog("RPC reconnected", .{ .method = method, .reason = @errorName(err) });
+            return result;
+        };
+    }
+    fn fetchOnce(r: *Rpc, client: *std.http.Client, keep_alive: bool, payload: []const u8, auth: []const u8, writer: *std.Io.Writer) anyerror!std.http.Client.FetchResult {
         const uri = try std.Uri.parse(r.config.bitcoind.rpc_url);
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
         const host = try (uri.host orelse return error.UriMissingHost).toRaw(&host_buffer);
         const headers: std.http.Client.Request.Headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } };
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.mem.indexOfScalar(u8, host, '_') == null) {
-            return r.client.fetch(.{ .location = .{ .uri = uri }, .method = .POST, .payload = payload, .response_writer = writer, .redirect_behavior = .unhandled, .headers = headers });
+            return client.fetch(.{ .location = .{ .uri = uri }, .method = .POST, .payload = payload, .response_writer = writer, .redirect_behavior = .unhandled, .headers = headers, .keep_alive = keep_alive });
         }
         // std.http.Client.fetch applies RFC 1123 hostname validation before
         // connecting. Supply a connection validated for Docker DNS instead.
         // Keep the original URI for Host, wallet paths and query parameters.
         var request = request: {
-            const connection = try r.client.connect(try rt.hostName(host), uri.port orelse 80, .plain);
+            const connection = try client.connect(try rt.hostName(host), uri.port orelse 80, .plain);
             errdefer {
                 connection.closing = true;
-                r.client.connection_pool.release(connection, rt.io);
+                client.connection_pool.release(connection, rt.io);
             }
-            break :request try r.client.request(.POST, uri, .{ .connection = connection, .redirect_behavior = .unhandled, .headers = headers });
+            break :request try client.request(.POST, uri, .{ .connection = connection, .redirect_behavior = .unhandled, .headers = headers, .keep_alive = keep_alive });
         };
         defer request.deinit();
         request.transfer_encoding = .{ .content_length = payload.len };
@@ -76,11 +96,14 @@ pub const Rpc = struct {
         var buffer: [2]Choice = undefined;
         var select: std.Io.Select(Choice) = .init(rt.io, &buffer);
         defer select.cancelDiscard();
-        try select.concurrent(.response, fetch, .{ r, payload, auth, &output.writer });
+        try select.concurrent(.response, fetch, .{ r, method, ms == null, payload, auth, &output.writer });
         try select.concurrent(.expired, wait, .{ms});
         const response = switch (try select.await()) {
             .expired => return error.RpcTimeout,
-            .response => |result| try result,
+            .response => |result| result catch |err| {
+                rt.debugLog("RPC transport failed", .{ .method = method, .longpoll = ms == null, .reason = @errorName(err) });
+                return err;
+            },
         };
         if (output.written().len > 32 * 1024 * 1024) return error.RpcResponseTooLarge;
         if (response.status != .ok and output.written().len == 0) {
