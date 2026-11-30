@@ -146,7 +146,7 @@ pub const Server = struct {
         if (get and std.mem.eql(u8, r.path, "/api/stats")) {
             const m = s.stats.stats();
             const job = s.engine.snapshot();
-            return jsonResponse(a, stream, 200, .{ .network = s.config.network, .ready = s.ready(job.ready, s.submitter.healthy.load(.acquire)), .job = job, .totals = m.totals, .hashrate = m.hashrate, .connections = m.connections, .uptime = m.uptime, .validationAvgNs = m.validation_avg_ns, .zmqNotifications = s.engine.zmq_notifications.load(.monotonic) });
+            return jsonResponse(a, stream, 200, .{ .network = s.config.network, .ready = s.ready(job.ready, s.submitter.healthy.load(.acquire)), .job = job, .totals = m.totals, .bestShareUserAgent = m.best_share_agent.text(), .hashrate = m.hashrate, .connections = m.connections, .uptime = m.uptime, .validationAvgNs = m.validation_avg_ns, .zmqNotifications = s.engine.zmq_notifications.load(.monotonic) });
         }
         if (get and (std.mem.eql(u8, r.path, "/healthz") or std.mem.eql(u8, r.path, "/health/live"))) return jsonResponse(a, stream, 200, .{ .live = true });
         if (get and (std.mem.eql(u8, r.path, "/readyz") or std.mem.eql(u8, r.path, "/health/ready"))) {
@@ -194,6 +194,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, r.path, "/api/shares")) return jsonResponse(a, stream, 200, try s.stats.shares(a));
         if (std.mem.eql(u8, r.path, "/api/blocks")) return jsonResponse(a, stream, 200, try s.stats.blocks(a));
         if (std.mem.eql(u8, r.path, "/api/info/chart")) return jsonResponse(a, stream, 200, try s.stats.chart(a));
+        if (std.mem.eql(u8, r.path, "/api/info/best-share-chart")) return jsonResponse(a, stream, 200, try s.stats.bestShareChart(a));
         if (std.mem.eql(u8, r.path, "/api/pool")) {
             const m = s.stats.stats();
             return jsonResponse(a, stream, 200, .{ .totalHashRate = m.hashrate, .blockHeight = s.engine.snapshot().height -| 1, .totalMiners = m.connections, .blocksFound = try s.stats.blocks(a) });

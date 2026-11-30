@@ -15,6 +15,7 @@ pub const Label = struct {
     }
 };
 pub const Bucket = struct { epoch: i64 = 0, work: f64 = 0 };
+pub const BestShareBucket = struct { epoch: i64 = 0, difficulty: f64 = 0 };
 pub const Worker = struct {
     id: u64,
     name: Label = .{},
@@ -35,17 +36,21 @@ const Share = struct { identity: Identity, hash: btc.Hash, difficulty: f64, assi
 // Keep the legacy worker field readable in version-1 snapshots, but never publish it.
 pub const Block = struct { hash: btc.Hash, height: u32, worker: Label = .{}, identity: Identity = .{}, time: i64, result: Label, accepted: bool = false };
 pub const Point = struct { time: i64, hashrate: f64, workers: usize };
+pub const BestSharePoint = struct { time: i64, difficulty: f64 };
 // Public miner identity is UA + en1 only; usernames can contain payout addresses.
 pub const WorkerDto = struct { userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
 pub const ShareDto = struct { userAgent: []const u8, extranonce1: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
 pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
 const SavedWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
-const Saved = struct { version: u32 = 1, totals: Totals, workers: []const SavedWorker, blocks: []const Block, chart: []const Point };
+const Saved = struct { version: u32 = 1, totals: Totals, workers: []const SavedWorker, blocks: []const Block, chart: []const Point, best_share: [48]BestShareBucket = @splat(.{}), best_share_agent: []const u8 = "" };
+const best_share_interval_ms: i64 = 30 * 60 * 1000;
 pub const Metrics = struct {
     mutex: rt.Mutex = .{},
     workers_map: std.AutoHashMap(u64, Worker),
     total: Totals = .{},
+    best_share_agent: Label = .{},
     buckets: [121]Bucket = @splat(.{}),
+    best_share_buckets: [48]BestShareBucket = @splat(.{}),
     shares_ring: [128]Share = undefined,
     share_count: usize = 0,
     share_next: usize = 0,
@@ -114,12 +119,22 @@ pub const Metrics = struct {
         }
         return work * 4294967296.0 / @as(f64, @floatFromInt(std.math.clamp(time - started, 15000, 600000))) * 1000;
     }
+    fn recordBestShare(buckets: *[48]BestShareBucket, time: i64, difficulty: f64) void {
+        const epoch = @divFloor(time, best_share_interval_ms);
+        const bucket = &buckets[@intCast(@mod(epoch, 48))];
+        if (bucket.epoch != epoch) bucket.* = .{ .epoch = epoch };
+        bucket.difficulty = @max(bucket.difficulty, difficulty);
+    }
     pub fn share(m: *Metrics, id: u64, assigned: f64, actual: f64, hash: btc.Hash, is_block: bool, ns: u64) void {
         m.mutex.lock();
         defer m.mutex.unlock();
         const time = rt.now();
+        recordBestShare(&m.best_share_buckets, time, actual);
         m.total.accepted += 1;
-        m.total.best_difficulty = @max(m.total.best_difficulty, actual);
+        if (actual > m.total.best_difficulty) {
+            m.total.best_difficulty = actual;
+            m.best_share_agent = if (m.workers_map.getPtr(id)) |w| w.agent else .{};
+        }
         m.total.validation_ns +%= ns;
         m.total.validation_samples += 1;
         add(&m.buckets, time, assigned);
@@ -165,7 +180,7 @@ pub const Metrics = struct {
         if (m.blocks_list.items.len >= 4096) _ = m.blocks_list.orderedRemove(0);
         m.blocks_list.append(.{ .hash = hash, .height = height, .identity = identity, .time = rt.now(), .result = Label.init(result), .accepted = accepted }) catch {};
     }
-    pub fn stats(m: *Metrics) struct { totals: Totals, hashrate: f64, connections: usize, uptime: i64, validation_avg_ns: u64 } {
+    pub fn stats(m: *Metrics) struct { totals: Totals, best_share_agent: Label, hashrate: f64, connections: usize, uptime: i64, validation_avg_ns: u64 } {
         m.mutex.lock();
         defer m.mutex.unlock();
         var count: usize = 0;
@@ -173,7 +188,7 @@ pub const Metrics = struct {
         while (it.next()) |w| {
             if (w.active) count += 1;
         }
-        return .{ .totals = m.total, .hashrate = rate(&m.buckets, rt.now(), m.started), .connections = count, .uptime = @divFloor(rt.now() - m.started, 1000), .validation_avg_ns = m.total.validation_ns / @max(1, m.total.validation_samples) };
+        return .{ .totals = m.total, .best_share_agent = m.best_share_agent, .hashrate = rate(&m.buckets, rt.now(), m.started), .connections = count, .uptime = @divFloor(rt.now() - m.started, 1000), .validation_avg_ns = m.total.validation_ns / @max(1, m.total.validation_samples) };
     }
     pub fn workers(m: *Metrics, a: std.mem.Allocator, active_only: bool) ![]WorkerDto {
         return m.filteredWorkers(a, active_only, null, null);
@@ -227,6 +242,19 @@ pub const Metrics = struct {
         defer m.mutex.unlock();
         return a.dupe(Point, m.points.items);
     }
+    pub fn bestShareChart(m: *Metrics, a: std.mem.Allocator) ![]BestSharePoint {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        const now = rt.now();
+        const epoch = @divFloor(now, best_share_interval_ms);
+        const out = try a.alloc(BestSharePoint, 48);
+        for (out, 0..) |*point, index| {
+            const tick = epoch - 47 + @as(i64, @intCast(index));
+            const bucket = m.best_share_buckets[@intCast(@mod(tick, 48))];
+            point.* = .{ .time = tick * best_share_interval_ms, .difficulty = if (bucket.epoch == tick) bucket.difficulty else 0 };
+        }
+        return out;
+    }
     pub fn workerChart(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]Point {
         m.mutex.lock();
         defer m.mutex.unlock();
@@ -261,7 +289,7 @@ pub const Metrics = struct {
             while (it.next()) |w| : (i += 1) {
                 workers_out[i] = .{ .id = w.id, .name = try a.dupe(u8, w.name.text()), .agent = try a.dupe(u8, w.agent.text()), .ex1 = try a.dupe(u8, w.ex1.text()), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff };
             }
-            break :blk Saved{ .totals = m.total, .workers = workers_out, .blocks = try a.dupe(Block, m.blocks_list.items), .chart = try a.dupe(Point, m.points.items) };
+            break :blk Saved{ .totals = m.total, .workers = workers_out, .blocks = try a.dupe(Block, m.blocks_list.items), .chart = try a.dupe(Point, m.points.items), .best_share = m.best_share_buckets, .best_share_agent = try a.dupe(u8, m.best_share_agent.text()) };
         };
         try rt.atomicFile(path, try rt.json(a, saved));
     }
@@ -275,6 +303,8 @@ pub const Metrics = struct {
         defer saved.deinit();
         if (saved.value.version != 1 or saved.value.blocks.len > 4096 or saved.value.chart.len > 2880) return error.InvalidStatsSnapshot;
         m.total = saved.value.totals;
+        m.best_share_buckets = saved.value.best_share;
+        m.best_share_agent = Label.init(saved.value.best_share_agent);
         for (saved.value.workers) |w| {
             try m.workers_map.put(w.id, .{ .id = w.id, .name = Label.init(w.name), .agent = Label.init(w.agent), .ex1 = Label.init(w.ex1), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff, .active = false });
         }
@@ -282,3 +312,20 @@ pub const Metrics = struct {
         try m.points.appendSlice(saved.value.chart);
     }
 };
+
+test "best share buckets keep the maximum per aligned half hour" {
+    var buckets: [48]BestShareBucket = @splat(.{});
+    const interval = best_share_interval_ms;
+    Metrics.recordBestShare(&buckets, interval * 100, 10);
+    Metrics.recordBestShare(&buckets, interval * 100 + 1, 25);
+    Metrics.recordBestShare(&buckets, interval * 101, 7);
+
+    try std.testing.expectEqual(@as(i64, 100), buckets[100 % 48].epoch);
+    try std.testing.expectEqual(@as(f64, 25), buckets[100 % 48].difficulty);
+    try std.testing.expectEqual(@as(i64, 101), buckets[101 % 48].epoch);
+    try std.testing.expectEqual(@as(f64, 7), buckets[101 % 48].difficulty);
+
+    Metrics.recordBestShare(&buckets, interval * 148, 3);
+    try std.testing.expectEqual(@as(i64, 148), buckets[100 % 48].epoch);
+    try std.testing.expectEqual(@as(f64, 3), buckets[100 % 48].difficulty);
+}

@@ -158,6 +158,19 @@
         color: var(--muted);
         margin-left: 6px;
       }
+      .network-summary {
+        border-top: 1px solid var(--line);
+        margin-top: 18px;
+        padding-top: 14px;
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .network-summary .big {
+        font-size: 21px;
+        margin: 4px 0 0;
+      }
       .hint {
         font-size: 12px;
         color: var(--muted);
@@ -220,6 +233,14 @@
         text-align: right;
         font-variant-numeric: tabular-nums;
         overflow-wrap: anywhere;
+      }
+      .best-share-chart {
+        height: 190px;
+        margin-top: 18px;
+      }
+      .best-share-chart svg {
+        width: 100%;
+        height: 100%;
       }
       .mono {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -349,6 +370,9 @@
         .cards {
           grid-template-columns: repeat(2, 1fr);
         }
+        .cards > .card:first-child {
+          grid-column: 1 / -1;
+        }
         .detailgrid {
           grid-template-columns: 1fr;
         }
@@ -439,6 +463,16 @@
             ><span class="unit" id="hashunit">H/s</span>
           </div>
           <div class="hint">基于最近 10 分钟有效 share · 低算力时波动较大</div>
+          <div class="network-summary">
+            <div>
+              <div class="label">全网算力</div>
+              <div class="big"><span id="network-hashrate">—</span><span class="unit" id="network-hashunit">H/s</span></div>
+            </div>
+            <div style="text-align: right">
+              <div class="label">全网难度</div>
+              <div class="big" id="network-difficulty">—</div>
+            </div>
+          </div>
         </section>
         <section class="card">
           <div class="label">在线矿机</div>
@@ -455,7 +489,7 @@
         <section class="card">
           <div class="label">最佳 Share 难度</div>
           <div class="big" id="best">—</div>
-          <div class="hint">历史最高纪录</div>
+          <div class="hint" id="best-agent">历史最高纪录</div>
         </section>
       </div>
       <section class="card chartcard">
@@ -505,6 +539,20 @@
             <span>交易数量</span><span id="transactions">-</span>
             <span>Share 接受率</span><span id="acceptance">-</span>
             <span>运行时间</span><span id="uptime">-</span>
+          </div>
+          <div class="row" style="margin-top: 22px">
+            <h2>24 小时最佳 Share 难度</h2>
+            <span class="hint">每柱 30 分钟 · diff</span>
+          </div>
+          <div class="best-share-chart">
+            <svg viewBox="0 0 1100 190" preserveAspectRatio="none" role="img" aria-label="最近 24 小时每半小时最高 Share 难度柱状图">
+              <g id="best-share-grid" fill="none" stroke="#2b3030" stroke-dasharray="3 6"></g>
+              <g id="best-share-axis" fill="#929f9c" font-size="13" text-anchor="end"></g>
+              <g id="best-share-bars" fill="#35a85b"></g>
+            </svg>
+          </div>
+          <div class="axisticks">
+            <span id="best-share-start">—</span><span>最近 24 小时</span><span id="best-share-end">—</span>
           </div>
         </section>
         <section class="card" aria-labelledby="p2p-title">
@@ -572,20 +620,21 @@
         return [number(n), units[i]];
       }
       function diff(n) {
-        return (
-          scaled(Number(n || 0), ["", "K", "M", "G", "T", "P"])[0] +
-          scaled(Number(n || 0), ["", "K", "M", "G", "T", "P"])[1]
-        );
+        const value = Number(n || 0);
+        if (value <= 0) return "0H";
+        return scaled(value, ["H", "K", "M", "G", "T", "P", "E", "Z"])
+          .join("");
       }
       function rate(n) {
         return scaled(Number(n || 0), [
           "H/s",
-          "kH/s",
+          "KH/s",
           "MH/s",
           "GH/s",
           "TH/s",
           "PH/s",
           "EH/s",
+          "ZH/s",
         ]).join(" ");
       }
       function time(ms) {
@@ -645,6 +694,59 @@
         $("area").setAttribute("d", d + " L1100 190 L0 190Z");
         text("chartstart", time(first));
         text("chartend", time(last));
+      }
+      function bestShareChart(points) {
+        const bars = $("best-share-bars"),
+          grid = $("best-share-grid"),
+          axis = $("best-share-axis"),
+          svg = "http://www.w3.org/2000/svg",
+          plotLeft = 82,
+          plotRight = 1090,
+          plotTop = 10,
+          plotBottom = 158,
+          plotHeight = plotBottom - plotTop,
+          values = points.map((point) => Math.max(0, Number(point.difficulty) || 0)),
+          max = Math.max(...values, 1),
+          maxLog = Math.log10(max + 1);
+        bars.replaceChildren();
+        grid.replaceChildren();
+        axis.replaceChildren();
+        for (let tick = 0; tick <= 4; tick++) {
+          const fraction = tick / 4,
+            value = Math.pow(10, maxLog * fraction) - 1,
+            y = plotBottom - plotHeight * fraction,
+            line = document.createElementNS(svg, "path"),
+            label = document.createElementNS(svg, "text");
+          line.setAttribute("d", `M${plotLeft} ${y}H${plotRight}`);
+          grid.append(line);
+          label.setAttribute("x", String(plotLeft - 8));
+          label.setAttribute("y", String(y + 4));
+          label.textContent = diff(value);
+          axis.append(label);
+        }
+        const slotWidth = (plotRight - plotLeft) / Math.max(points.length, 1),
+          barWidth = Math.max(2, slotWidth * 0.68);
+        points.forEach((point, index) => {
+          const value = values[index],
+            height = value > 0 ? (Math.log10(value + 1) / maxLog) * plotHeight : 0,
+            x = plotLeft + index * slotWidth + (slotWidth - barWidth) / 2,
+            y = plotBottom - height,
+            bar = document.createElementNS(svg, "rect"),
+            title = document.createElementNS(svg, "title");
+          bar.setAttribute("x", x.toFixed(2));
+          bar.setAttribute("y", y.toFixed(2));
+          bar.setAttribute("width", barWidth.toFixed(2));
+          bar.setAttribute("height", Math.max(height, value > 0 ? 1 : 0).toFixed(2));
+          title.textContent = `${new Date(point.time).toLocaleString("zh-CN", { hour12: false })} · Best share: ${diff(value)}`;
+          bar.append(title);
+          bars.append(bar);
+        });
+        if (points.length) {
+          const first = points[0].time,
+            last = points.at(-1).time;
+          text("best-share-start", new Date(first).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }));
+          text("best-share-end", new Date(last + 30 * 60 * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }));
+        }
       }
       function minerIdentity(row) {
         const agent = row.userAgent || "Unknown";
@@ -787,13 +889,14 @@
         if (loading) return;
         loading = true;
         try {
-          const [s, workers, shares, blocks, points, config] = await Promise.all(
+          const [s, workers, shares, blocks, points, bestShares, config] = await Promise.all(
             [
               "/api/stats",
               "/api/workers",
               "/api/shares",
               "/api/blocks",
               "/api/info/chart",
+              "/api/info/best-share-chart",
               "/api/config",
             ].map(api),
           );
@@ -803,18 +906,33 @@
           $("management-disabled").hidden = Boolean(config.managementPath);
           const h = scaled(s.hashrate, [
             "H/s",
-            "kH/s",
+            "KH/s",
             "MH/s",
             "GH/s",
             "TH/s",
             "PH/s",
             "EH/s",
+            "ZH/s",
           ]);
           text("hashrate", h[0]);
           text("hashunit", h[1]);
+          const networkHashrate = scaled(s.job.networkDifficulty * 4294967296 / 600, [
+            "H/s",
+            "KH/s",
+            "MH/s",
+            "GH/s",
+            "TH/s",
+            "PH/s",
+            "EH/s",
+            "ZH/s",
+          ]);
+          text("network-hashrate", networkHashrate[0]);
+          text("network-hashunit", networkHashrate[1]);
+          text("network-difficulty", diff(s.job.networkDifficulty));
           text("miners", s.connections);
           text("blocks", s.totals.blocks_accepted);
           text("best", diff(s.totals.best_difficulty));
+          text("best-agent", s.bestShareUserAgent ? `历史最高纪录 · ${s.bestShareUserAgent}` : "历史最高纪录");
           text("height", number(s.job.height));
           text(
             "job",
@@ -838,6 +956,7 @@
           );
           $("error").style.display = "none";
           chart(points);
+          bestShareChart(bestShares);
           render();
         } catch (e) {
           text("status", "连接中断");

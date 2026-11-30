@@ -30,13 +30,21 @@ test "public miner metrics expose UA and en1 without usernames or session IDs" {
     try stats.connect(1001, private_name, "Bitaxe/1.0", "01020304", 32);
     try stats.connect(1002, private_name, "OtherMiner/2.0", "05060708", 64);
     stats.share(1001, 32, 48, @splat(1), true, 100);
+    stats.share(1002, 64, 96, @splat(2), false, 100);
     stats.block(@splat(1), 102, .{ .agent = metrics.Label.init("Bitaxe/1.0"), .ex1 = metrics.Label.init("01020304") }, "queued", false);
+
+    const best_share = try stats.bestShareChart(a);
+    try std.testing.expectEqual(@as(usize, 48), best_share.len);
+    try std.testing.expectEqualStrings("OtherMiner/2.0", stats.best_share_agent.text());
+    var best_bucket_diff: f64 = 0;
+    for (stats.best_share_buckets) |bucket| best_bucket_diff = @max(best_bucket_diff, bucket.difficulty);
+    try std.testing.expectEqual(@as(f64, 96), best_bucket_diff);
 
     try expectPublicRows(a, try stats.workers(a, false));
     const shares = try stats.shares(a);
     try expectPublicRows(a, shares);
-    try std.testing.expectEqualStrings("Bitaxe/1.0", shares[0].userAgent);
-    try std.testing.expectEqualStrings("01020304", shares[0].extranonce1);
+    try std.testing.expectEqualStrings("Bitaxe/1.0", shares[1].userAgent);
+    try std.testing.expectEqualStrings("01020304", shares[1].extranonce1);
     try expectPublicRows(a, try stats.blocks(a));
 
     const selected = try stats.clientWorkers(a, private_name, 1002);
@@ -51,7 +59,7 @@ test "public miner metrics expose UA and en1 without usernames or session IDs" {
     // History must retain the submitting connection's identity after it is evicted.
     try std.testing.expect(stats.workers_map.remove(1001));
     try stats.connect(1001, private_name, "ReconnectedMiner/3.0", "090a0b0c", 128);
-    try std.testing.expectEqualStrings("01020304", (try stats.shares(a))[0].extranonce1);
+    try std.testing.expectEqualStrings("01020304", (try stats.shares(a))[1].extranonce1);
     stats.block(@splat(1), 102, .{}, "accepted", true);
     const blocks = try stats.blocks(a);
     try std.testing.expectEqualStrings("Bitaxe/1.0", blocks[0].userAgent);
@@ -84,6 +92,26 @@ test "legacy block snapshots remain readable without publishing their worker lab
     try std.testing.expectEqualStrings("01020304", restored.value.identity.ex1.text());
 }
 
+test "legacy metrics snapshots load with empty best share buckets" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "legacy-stats.json" });
+    defer rt.alloc.free(path);
+    const snapshot = try rt.alloc.dupe(u8, "{\"version\":1,\"totals\":{},\"workers\":[],\"blocks\":[],\"chart\":[]}");
+    defer rt.alloc.free(snapshot);
+    try rt.atomicFile(path, snapshot);
+
+    var restored = metrics.Metrics.init();
+    defer restored.deinit();
+    try restored.load(path);
+    for (restored.best_share_buckets) |bucket| {
+        try std.testing.expectEqual(@as(i64, 0), bucket.epoch);
+        try std.testing.expectEqual(@as(f64, 0), bucket.difficulty);
+    }
+}
+
 test "more than 4096 active workers can authorize and restore their statistics" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
@@ -94,6 +122,9 @@ test "more than 4096 active workers can authorize and restore their statistics" 
         try stats.connect(id, "worker", "Miner/1.0", try std.fmt.bufPrint(&ex1, "{x:0>8}", .{id}), 32);
     }
     try std.testing.expectEqual(@as(usize, 5001), stats.stats().connections);
+    const share_epoch = @divFloor(rt.now(), 30 * 60 * 1000);
+    stats.best_share_buckets[@intCast(@mod(share_epoch, 48))] = .{ .epoch = share_epoch, .difficulty = 1234567 };
+    stats.best_share_agent = metrics.Label.init("NiceHash/1.0.0");
     _ = stats.disconnect(1);
     try stats.connect(5002, "worker", "Miner/1.0", "0000138a", 32);
     try std.testing.expectEqual(@as(usize, 5001), stats.stats().connections);
@@ -109,6 +140,14 @@ test "more than 4096 active workers can authorize and restore their statistics" 
     try restored.load(path);
     try std.testing.expectEqual(@as(u32, 5001), restored.workers_map.count());
     try std.testing.expectEqual(@as(usize, 0), restored.stats().connections);
+    const share_points = try restored.bestShareChart(rt.alloc);
+    defer rt.alloc.free(share_points);
+    try std.testing.expectEqual(@as(usize, 48), share_points.len);
+    try std.testing.expectEqual(@as(f64, 1234567), restored.best_share_buckets[@intCast(@mod(share_epoch, 48))].difficulty);
+    try std.testing.expectEqualStrings("NiceHash/1.0.0", restored.best_share_agent.text());
+    for (share_points[1..], 1..) |point, index| {
+        try std.testing.expect(point.time > share_points[index - 1].time);
+    }
     try stats.connect(5003, "worker", "Miner/1.0", "0000138b", 32);
     try std.testing.expectEqual(@as(usize, 5002), stats.stats().connections);
 }
