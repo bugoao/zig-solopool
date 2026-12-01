@@ -24,6 +24,58 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
     await page.locator("#status").filter({ hasText: "运行正常" }).waitFor();
     await page.locator("#p2p-events li").first().waitFor();
     assert.equal(await page.locator("#endpoint").count(), 0);
+    await page.waitForFunction(() => document.querySelector("#network-hashrate").textContent !== "—");
+    const dashboardStats = await (await page.request.get(new URL("/api/stats", server.dashboard).href)).json();
+    assert.ok(Number.isFinite(dashboardStats.networkHashRate), dashboardStats);
+    assert.ok(Number.isSafeInteger(dashboardStats.job.rewardSatoshis), dashboardStats.job);
+    assert.equal(await page.locator("#reward").innerText(), await page.evaluate((satoshis) => btcFromSatoshis(satoshis), dashboardStats.job.rewardSatoshis));
+    assert.equal(await page.evaluate(() => btcFromSatoshis(314617697)), "3.14617697");
+    assert.ok(await page.locator("#chart-y-axis text").count() >= 2);
+    assert.equal(await page.locator("#chart-x-axis text").count(), 5);
+    assert.ok(await page.locator("#best-share-axis text").count() >= 2);
+    const bestShareFixture = Array.from({ length: 48 }, (_, index) => ({
+      time: Date.now() - (47 - index) * 30 * 60 * 1000,
+      difficulty: index === 47 ? 98_890_000 : Math.pow(10, 4 + (index % 5)),
+    }));
+    await page.evaluate((points) => bestShareChart(points), bestShareFixture);
+    const hasExponentLabels = await page.locator("#best-share-axis text").allTextContents();
+    assert.deepEqual(hasExponentLabels.slice(1), ["10K", "100K", "1M", "10M", "100M"]);
+    await page.evaluate(async () => bestShareChart(await api("/api/info/best-share-chart")));
+    const desktopSvgSizes = await page.evaluate(() => ["#hashrate-chart", "#best-share-svg"].map((selector) => {
+      const svg = document.querySelector(selector);
+      return [svg.viewBox.baseVal.width, svg.clientWidth, svg.viewBox.baseVal.height, svg.clientHeight];
+    }));
+    assert.ok(desktopSvgSizes.every(([viewWidth, clientWidth, viewHeight, clientHeight]) => viewWidth === clientWidth && viewHeight === clientHeight), desktopSvgSizes);
+
+    let mockedNetworkHashRate = 1_000_000_000_000;
+    await page.route("**/api/stats", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.networkHashRate = mockedNetworkHashRate;
+      await route.fulfill({ response, body: JSON.stringify(data) });
+    });
+    await page.waitForFunction(() => !loading);
+    await page.evaluate(() => refresh());
+    assert.equal(await page.locator("#network-hashrate").innerText(), "1");
+    assert.equal(await page.locator("#network-hashunit").innerText(), "TH/s");
+    mockedNetworkHashRate = 2_000_000_000_000;
+    await page.waitForFunction(() => !loading);
+    await page.evaluate(() => refresh());
+    assert.equal(await page.locator("#network-hashrate").innerText(), "2");
+    const mockedTrend = Array.from({ length: 25 }, (_, index) => ({
+      time: Date.now() - (24 - index) * 60 * 60 * 1000,
+      hashrate: (index + 1) * 1_000_000_000_000,
+      workers: 1,
+    }));
+    await page.evaluate((points) => chart(points), mockedTrend);
+    const trendLabels = await page.locator("#chart-y-axis text").allTextContents();
+    assert.ok(trendLabels.length >= 3, trendLabels);
+    assert.ok(trendLabels.every((label) => /TH\/s$/.test(label)), trendLabels);
+    await page.unroute("**/api/stats");
+    await page.waitForFunction(() => !loading);
+    await page.evaluate(() => refresh());
+    results.push("network_hashrate_card_updates_from_api_and_btc_reward_formats_satoshis");
+
     const activity = await (await page.request.get(new URL("/api/p2p/activity", server.dashboard).href)).json();
     assert.equal(await page.locator("#p2p-events li .row span").first().innerText(), activity.events[0].peer || `Peer ${activity.events[0].peerId}`);
     assert.equal(await page.locator("#p2p-events .mono").first().getAttribute("title").then((s) => /^[0-9a-f]{64}$/.test(s)), true);
@@ -67,6 +119,16 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
 
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.waitForFunction(() => ["#hashrate-chart", "#best-share-svg"].every((selector) => {
+      const svg = document.querySelector(selector);
+      return svg.viewBox.baseVal.width === svg.clientWidth && svg.viewBox.baseVal.height === svg.clientHeight;
+    }));
+    const mobileSvgSizes = await page.evaluate(() => ["#hashrate-chart", "#best-share-svg"].map((selector) => {
+      const svg = document.querySelector(selector);
+      return [svg.viewBox.baseVal.width, svg.clientWidth, svg.viewBox.baseVal.height, svg.clientHeight];
+    }));
+    assert.ok(mobileSvgSizes.every(([viewWidth, clientWidth, viewHeight, clientHeight]) => viewWidth === clientWidth && viewHeight === clientHeight), mobileSvgSizes);
+    assert.equal(await page.locator(".cards > .card").count(), 5);
     await page.screenshot({ path: path.join(output, "dashboard-mobile.png"), fullPage: true });
     results.push("mobile_layout_without_page_overflow");
 

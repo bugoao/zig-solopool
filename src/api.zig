@@ -146,7 +146,7 @@ pub const Server = struct {
         if (get and std.mem.eql(u8, r.path, "/api/stats")) {
             const m = s.stats.stats();
             const job = s.engine.snapshot();
-            return jsonResponse(a, stream, 200, .{ .network = s.config.network, .ready = s.ready(job.ready, s.submitter.healthy.load(.acquire)), .job = job, .totals = m.totals, .bestShareUserAgent = m.best_share_agent.text(), .hashrate = m.hashrate, .connections = m.connections, .uptime = m.uptime, .validationAvgNs = m.validation_avg_ns, .zmqNotifications = s.engine.zmq_notifications.load(.monotonic) });
+            return jsonResponse(a, stream, 200, .{ .network = s.config.network, .ready = s.ready(job.ready, s.submitter.healthy.load(.acquire)), .job = job, .networkHashRate = s.engine.networkHashRate(), .totals = m.totals, .bestShareUserAgent = m.best_share_agent.text(), .hashrate = m.hashrate, .connections = m.connections, .uptime = m.uptime, .validationAvgNs = m.validation_avg_ns, .zmqNotifications = s.engine.zmq_notifications.load(.monotonic) });
         }
         if (get and (std.mem.eql(u8, r.path, "/healthz") or std.mem.eql(u8, r.path, "/health/live"))) return jsonResponse(a, stream, 200, .{ .live = true });
         if (get and (std.mem.eql(u8, r.path, "/readyz") or std.mem.eql(u8, r.path, "/health/ready"))) {

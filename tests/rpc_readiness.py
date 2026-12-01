@@ -205,12 +205,26 @@ def run(args):
         core = Core(evidence.directory, args.bitcoind)
         gate = ResponseGate(core.rpc)
         proxy = RpcProxy(gate)
+        proxy.network_hashrate_result = 123456789
+        proxy.reject_network_hashrate.set()
         publisher = EventPublisher()
         config = core.config()
         config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}",
                                   rpc_timeout_ms=5000, failure_grace_ms=500, zmq_block_urls=[publisher.url])
         pool = Pool(args.pool, evidence.directory / "pool", config, duration=60)
         assert publisher.ready.wait(5), "controlled ZMQ publisher not connected"
+        until(lambda: proxy.call_count("getnetworkhashps") > 0, description="initial network hashrate RPC")
+        stats = pool.get("/api/stats")
+        assert stats["ready"] is True and stats["networkHashRate"] is None, stats
+        proxy.reject_network_hashrate.clear()
+        until(
+            lambda: pool.get("/api/stats")["networkHashRate"] == 123456789,
+            timeout=20,
+            description="network hashrate retry after transient RPC failure",
+        )
+        assert (24,) in proxy.network_hashrate_params, proxy.network_hashrate_params
+        assert pool.get("/api/stats")["ready"] is True
+        evidence.check("network_hashrate_uses_recent_24_blocks_and_recovers_independently")
         check_template_race(core, pool, proxy, publisher, gate, evidence)
         check_same_tip_update(core, pool, proxy, publisher, gate, evidence)
         check_transport_recovery(core, pool, proxy, publisher, gate, evidence)

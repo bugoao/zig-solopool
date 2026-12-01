@@ -21,7 +21,8 @@ const AppliedGbt = struct {
             std.mem.eql(u8, &known.fingerprint, &job.fingerprint);
     }
 };
-pub const Snapshot = struct { ready: bool, rpc: bool, height: u32, jobId: u64, source: []const u8, transactions: usize, transactionBytes: usize, retainedJobs: usize, retainedBytes: usize, networkDifficulty: f64, fast: bool, lastRefreshMs: i64, epoch: u64 };
+pub const Snapshot = struct { ready: bool, rpc: bool, height: u32, rewardSatoshis: u64, jobId: u64, source: []const u8, transactions: usize, transactionBytes: usize, retainedJobs: usize, retainedBytes: usize, networkDifficulty: f64, fast: bool, lastRefreshMs: i64, epoch: u64 };
+const network_hashrate_interval_ms: i64 = 15_000;
 pub const Engine = struct {
     config: *const Config,
     rpc: *Rpc,
@@ -39,6 +40,7 @@ pub const Engine = struct {
     online: bool = false,
     failure_since: ?i64 = null,
     last_refresh: i64 = 0,
+    network_hashrate: ?f64 = null,
     notify_context: ?*anyopaque = null,
     notify: ?*const fn (*anyopaque, *Job, bool) void = null,
     refresh_requested: std.atomic.Value(bool) = .init(false),
@@ -48,6 +50,7 @@ pub const Engine = struct {
     activity: @import("activity.zig").Feed = .{},
     longpoll: ?std.Thread = null,
     maintenance: ?std.Thread = null,
+    network_hashrate_thread: ?std.Thread = null,
     longpoll_id: []const u8 = "",
     pub fn init(c: *const Config, r: *Rpc) Engine {
         var e: Engine = .{ .config = c, .rpc = r, .entries = rt.List(Entry).init(rt.alloc) };
@@ -100,7 +103,37 @@ pub const Engine = struct {
         e.mutex.lock();
         defer e.mutex.unlock();
         const j = e.current;
-        return .{ .ready = e.online and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.transaction_count else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
+        return .{ .ready = e.online and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .rewardSatoshis = if (j) |v| v.value else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.transaction_count else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
+    }
+    pub fn networkHashRate(e: *Engine) ?f64 {
+        e.mutex.lock();
+        defer e.mutex.unlock();
+        return e.network_hashrate;
+    }
+    fn refreshNetworkHashRate(e: *Engine) void {
+        var response = e.rpc.regular("getnetworkhashps", .{@as(u32, 24)}) catch |err| {
+            rt.warn("network hashrate refresh failed", .{ .reason = @errorName(err) });
+            return;
+        };
+        defer response.deinit();
+        const value = rt.num(rt.get(response.value, "result"), -1);
+        if (!std.math.isFinite(value) or value < 0) {
+            rt.warn("network hashrate refresh failed", .{ .reason = "invalid_result" });
+            return;
+        }
+        e.mutex.lock();
+        e.network_hashrate = value;
+        e.mutex.unlock();
+    }
+    fn networkHashRateLoop(e: *Engine) void {
+        var next_sample = rt.mono();
+        while (!rt.stopping.load(.acquire)) {
+            if (rt.mono() >= next_sample) {
+                e.refreshNetworkHashRate();
+                next_sample = rt.mono() + network_hashrate_interval_ms;
+            }
+            rt.sleep(250);
+        }
     }
     fn retainedBytesLocked(e: *Engine) usize {
         var total: usize = 0;
@@ -330,8 +363,13 @@ pub const Engine = struct {
         try e.refresh("startup");
         e.maintenance = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, maintenanceLoop, .{e});
         e.longpoll = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, longpollLoop, .{e});
+        e.network_hashrate_thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, networkHashRateLoop, .{e});
     }
     pub fn join(e: *Engine) void {
+        if (e.network_hashrate_thread) |t| {
+            t.join();
+            e.network_hashrate_thread = null;
+        }
         if (e.maintenance) |t| {
             t.join();
             e.maintenance = null;

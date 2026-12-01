@@ -131,8 +131,14 @@
       }
       .cards {
         display: grid;
-        grid-template-columns: 2fr repeat(3, 1fr);
+        grid-template-columns: repeat(6, minmax(0, 1fr));
         gap: 16px;
+      }
+      .cards > .card:first-child {
+        grid-column: span 2;
+      }
+      .cards > .card {
+        min-width: 0;
       }
       .card {
         background: var(--panel);
@@ -171,6 +177,15 @@
         font-size: 21px;
         margin: 4px 0 0;
       }
+      .big.reward-value {
+        font-size: clamp(14px, 1.25vw, 18px);
+        letter-spacing: -0.4px;
+        white-space: nowrap;
+      }
+      .reward-value .unit {
+        font-size: 12px;
+        margin-left: 4px;
+      }
       .hint {
         font-size: 12px;
         color: var(--muted);
@@ -196,7 +211,13 @@
       .chart svg {
         width: 100%;
         height: 100%;
-        overflow: visible;
+        display: block;
+      }
+      .chart-svg text,
+      .best-share-chart svg text {
+        font-family: inherit;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
       }
       .emptychart {
         position: absolute;
@@ -241,6 +262,7 @@
       .best-share-chart svg {
         width: 100%;
         height: 100%;
+        display: block;
       }
       .mono {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -366,13 +388,15 @@
       .spark {
         color: var(--accent);
       }
-      @media (max-width: 900px) {
+      @media (max-width: 1220px) {
         .cards {
-          grid-template-columns: repeat(2, 1fr);
+          grid-template-columns: repeat(2, minmax(0, 1fr));
         }
         .cards > .card:first-child {
           grid-column: 1 / -1;
         }
+      }
+      @media (max-width: 900px) {
         .detailgrid {
           grid-template-columns: 1fr;
         }
@@ -473,6 +497,7 @@
               <div class="big" id="network-difficulty">—</div>
             </div>
           </div>
+          <div class="hint" style="margin-top: 6px">近 24 个区块估算，随新区块更新</div>
         </section>
         <section class="card">
           <div class="label">在线矿机</div>
@@ -491,6 +516,11 @@
           <div class="big" id="best">—</div>
           <div class="hint" id="best-agent">历史最高纪录</div>
         </section>
+        <section class="card reward-card">
+          <div class="label">当前区块奖励</div>
+          <div class="big reward-value"><span id="reward">—</span><span class="unit">BTC</span></div>
+          <div class="hint" id="reward-hint">等待当前区块模板</div>
+        </section>
       </div>
       <section class="card chartcard">
         <div class="row">
@@ -499,8 +529,9 @@
         </div>
         <div class="chart" id="chart">
           <svg
+            id="hashrate-chart"
             viewBox="0 0 1100 190"
-            preserveAspectRatio="none"
+            class="chart-svg"
             aria-label="算力趋势图"
             role="img"
           >
@@ -510,9 +541,8 @@
                 <stop offset="1" stop-color="#e7b273" stop-opacity="0" />
               </linearGradient>
             </defs>
-            <g stroke="#2b3030" stroke-dasharray="3 6">
-              <path d="M0 20H1100M0 70H1100M0 120H1100M0 170H1100" />
-            </g>
+            <g id="chart-grid" fill="none" stroke="#2b3030" stroke-dasharray="3 6"></g>
+            <g id="chart-y-axis" fill="#929f9c" text-anchor="end"></g>
             <path id="area" fill="url(#fill)" />
             <path
               id="line"
@@ -521,13 +551,11 @@
               stroke-width="2"
               vector-effect="non-scaling-stroke"
             />
+            <g id="chart-x-axis" fill="#929f9c" text-anchor="middle"></g>
           </svg>
           <div class="emptychart" id="emptychart">
             连接矿机后开始积累算力数据
           </div>
-        </div>
-        <div class="axisticks">
-          <span id="chartstart">—</span><span id="chartend">—</span>
         </div>
       </section>
       <div class="detailgrid">
@@ -545,7 +573,7 @@
             <span class="hint">每柱 30 分钟 · diff</span>
           </div>
           <div class="best-share-chart">
-            <svg viewBox="0 0 1100 190" preserveAspectRatio="none" role="img" aria-label="最近 24 小时每半小时最高 Share 难度柱状图">
+            <svg id="best-share-svg" viewBox="0 0 1100 190" role="img" aria-label="最近 24 小时每半小时最高 Share 难度柱状图">
               <g id="best-share-grid" fill="none" stroke="#2b3030" stroke-dasharray="3 6"></g>
               <g id="best-share-axis" fill="#929f9c" font-size="13" text-anchor="end"></g>
               <g id="best-share-bars" fill="#35a85b"></g>
@@ -606,7 +634,10 @@
       "use strict";
       const $ = (id) => document.getElementById(id);
       let state = { workers: [], shares: [], blocks: [] },
-        tab = "workers";
+        tab = "workers",
+        trendPoints = [],
+        bestSharePoints = [];
+      const svgNamespace = "http://www.w3.org/2000/svg";
       const number = (n) => {
         const value = Number(n || 0);
         return value > 0 && value < 0.01 ? value.toExponential(2) : value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
@@ -624,6 +655,12 @@
         if (value <= 0) return "0H";
         return scaled(value, ["H", "K", "M", "G", "T", "P", "E", "Z"])
           .join("");
+      }
+      function btcFromSatoshis(value) {
+        const satoshis = BigInt(value);
+        const whole = satoshis / 100000000n;
+        const fraction = String(satoshis % 100000000n).padStart(8, "0");
+        return `${whole}.${fraction}`;
       }
       function rate(n) {
         return scaled(Number(n || 0), [
@@ -668,75 +705,158 @@
         $("toast").style.display = "block";
         setTimeout(() => ($("toast").style.display = "none"), 2000);
       }
-      function chart(points) {
-        points = points.filter((p) => p.time >= Date.now() - 86400000);
-        $("emptychart").style.display = points.some((p) => p.hashrate > 0)
-          ? "none"
-          : "grid";
-        if (points.length < 2) {
-          $("line").setAttribute("d", "");
-          $("area").setAttribute("d", "");
-          return;
+      function svgNode(name, attributes = {}) {
+        const element = document.createElementNS(svgNamespace, name);
+        for (const [key, value] of Object.entries(attributes)) {
+          element.setAttribute(key, String(value));
         }
-        const max = Math.max(...points.map((p) => p.hashrate), 1),
-          first = points[0].time,
-          last = points.at(-1).time;
-        let d = points
-          .map(
-            (p, i) =>
-              (i ? "L" : "M") +
-              (((p.time - first) / (last - first)) * 1100).toFixed(2) +
-              " " +
-              (170 - (p.hashrate / max) * 150).toFixed(2),
-          )
+        return element;
+      }
+      function svgSize(element) {
+        const width = Math.max(1, element.clientWidth);
+        const height = Math.max(1, element.clientHeight);
+        element.setAttribute("viewBox", `0 0 ${width} ${height}`);
+        return { width, height };
+      }
+      function niceStep(maximum) {
+        const rawStep = maximum > 0 ? maximum / 4 : 1;
+        const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
+        const fraction = rawStep / magnitude;
+        const multiplier = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
+        return multiplier * magnitude;
+      }
+      function rateAxis(value, maximum) {
+        const units = ["H/s", "KH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s", "ZH/s"];
+        let divisor = 1;
+        let unitIndex = 0;
+        while (maximum / divisor >= 1000 && unitIndex < units.length - 1) {
+          divisor *= 1000;
+          unitIndex++;
+        }
+        return `${number(value / divisor)} ${units[unitIndex]}`;
+      }
+      function chart(points) {
+        trendPoints = points;
+        const svg = $("hashrate-chart"),
+          grid = $("chart-grid"),
+          yAxis = $("chart-y-axis"),
+          xAxis = $("chart-x-axis"),
+          { width, height } = svgSize(svg),
+          plotLeft = 78,
+          plotRight = width - 12,
+          plotTop = 12,
+          plotBottom = height - 30,
+          plotHeight = plotBottom - plotTop,
+          now = Date.now(),
+          day = 24 * 60 * 60 * 1000,
+          start = now - day;
+        points = points
+          .filter((point) => point.time >= start && point.time <= now && Number.isFinite(Number(point.hashrate)))
+          .sort((left, right) => left.time - right.time);
+        $("emptychart").style.display = points.some((point) => point.hashrate > 0) ? "none" : "grid";
+        grid.replaceChildren();
+        yAxis.replaceChildren();
+        xAxis.replaceChildren();
+
+        const maximum = Math.max(...points.map((point) => Math.max(0, Number(point.hashrate) || 0)), 0),
+          step = niceStep(maximum),
+          axisMaximum = Math.max(step, Math.ceil(maximum / step) * step),
+          tickCount = Math.round(axisMaximum / step),
+          plotWidth = plotRight - plotLeft;
+        for (let index = 0; index <= tickCount; index++) {
+          const value = index * step,
+            y = plotBottom - (value / axisMaximum) * plotHeight,
+            line = svgNode("path", { d: `M${plotLeft} ${y}H${plotRight}` }),
+            label = svgNode("text", { x: plotLeft - 8, y: y + 4 });
+          label.textContent = rateAxis(value, axisMaximum);
+          grid.append(line);
+          yAxis.append(label);
+        }
+        for (let index = 0; index <= 4; index++) {
+          const timestamp = start + (day * index) / 4,
+            x = plotLeft + (plotWidth * index) / 4,
+            line = svgNode("path", { d: `M${x} ${plotTop}V${plotBottom}` }),
+            label = svgNode("text", {
+              x,
+              y: height - 8,
+              "text-anchor": index === 0 ? "start" : index === 4 ? "end" : "middle",
+            });
+          label.textContent = new Date(timestamp).toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          });
+          grid.append(line);
+          xAxis.append(label);
+        }
+
+        const coordinates = points.map((point) => ({
+          x: plotLeft + ((point.time - start) / day) * plotWidth,
+          y: plotBottom - (Math.max(0, Number(point.hashrate) || 0) / axisMaximum) * plotHeight,
+        }));
+        const path = coordinates
+          .map((point, index) => `${index === 0 ? "M" : "L"}${point.x.toFixed(2)} ${point.y.toFixed(2)}`)
           .join(" ");
-        $("line").setAttribute("d", d);
-        $("area").setAttribute("d", d + " L1100 190 L0 190Z");
-        text("chartstart", time(first));
-        text("chartend", time(last));
+        $("line").setAttribute("d", path);
+        $("area").setAttribute(
+          "d",
+          coordinates.length
+            ? `${path} L${coordinates.at(-1).x.toFixed(2)} ${plotBottom} L${coordinates[0].x.toFixed(2)} ${plotBottom}Z`
+            : "",
+        );
       }
       function bestShareChart(points) {
-        const bars = $("best-share-bars"),
+        bestSharePoints = points;
+        const svg = $("best-share-svg"),
+          bars = $("best-share-bars"),
           grid = $("best-share-grid"),
           axis = $("best-share-axis"),
-          svg = "http://www.w3.org/2000/svg",
-          plotLeft = 82,
-          plotRight = 1090,
-          plotTop = 10,
-          plotBottom = 158,
+          { width, height } = svgSize(svg),
+          plotLeft = 78,
+          plotRight = width - 12,
+          plotTop = 12,
+          plotBottom = height - 12,
           plotHeight = plotBottom - plotTop,
           values = points.map((point) => Math.max(0, Number(point.difficulty) || 0)),
-          max = Math.max(...values, 1),
-          maxLog = Math.log10(max + 1);
+          maximum = Math.max(...values, 0),
+          topExponent = maximum > 0 ? Math.ceil(Math.log10(maximum)) : 0,
+          axisMaximum = Math.pow(10, topExponent),
+          logBase = Math.pow(10, topExponent - 4),
+          maxLog = Math.log1p(axisMaximum / logBase);
         bars.replaceChildren();
         grid.replaceChildren();
         axis.replaceChildren();
-        for (let tick = 0; tick <= 4; tick++) {
-          const fraction = tick / 4,
-            value = Math.pow(10, maxLog * fraction) - 1,
+        const ticks = [0];
+        if (maximum > 0) {
+          for (let exponent = topExponent - 4; exponent <= topExponent; exponent++) {
+            ticks.push(Math.pow(10, exponent));
+          }
+        } else {
+          ticks.push(1);
+        }
+        for (const value of ticks) {
+          const fraction = Math.log1p(value / logBase) / maxLog,
             y = plotBottom - plotHeight * fraction,
-            line = document.createElementNS(svg, "path"),
-            label = document.createElementNS(svg, "text");
-          line.setAttribute("d", `M${plotLeft} ${y}H${plotRight}`);
+            line = svgNode("path", { d: `M${plotLeft} ${y}H${plotRight}` }),
+            label = svgNode("text", { x: plotLeft - 8, y: y + 4 });
           grid.append(line);
-          label.setAttribute("x", String(plotLeft - 8));
-          label.setAttribute("y", String(y + 4));
           label.textContent = diff(value);
           axis.append(label);
         }
         const slotWidth = (plotRight - plotLeft) / Math.max(points.length, 1),
-          barWidth = Math.max(2, slotWidth * 0.68);
+          barWidth = Math.max(1, slotWidth * 0.68);
         points.forEach((point, index) => {
           const value = values[index],
-            height = value > 0 ? (Math.log10(value + 1) / maxLog) * plotHeight : 0,
+            barHeight = value > 0 ? (Math.log1p(value / logBase) / maxLog) * plotHeight : 0,
             x = plotLeft + index * slotWidth + (slotWidth - barWidth) / 2,
-            y = plotBottom - height,
-            bar = document.createElementNS(svg, "rect"),
-            title = document.createElementNS(svg, "title");
-          bar.setAttribute("x", x.toFixed(2));
-          bar.setAttribute("y", y.toFixed(2));
-          bar.setAttribute("width", barWidth.toFixed(2));
-          bar.setAttribute("height", Math.max(height, value > 0 ? 1 : 0).toFixed(2));
+            y = plotBottom - barHeight,
+            bar = svgNode("rect", {
+              x: x.toFixed(2),
+              y: y.toFixed(2),
+              width: barWidth.toFixed(2),
+              height: Math.max(barHeight, value > 0 ? 1 : 0).toFixed(2),
+            }),
+            title = svgNode("title");
           title.textContent = `${new Date(point.time).toLocaleString("zh-CN", { hour12: false })} · Best share: ${diff(value)}`;
           bar.append(title);
           bars.append(bar);
@@ -748,6 +868,12 @@
           text("best-share-end", new Date(last + 30 * 60 * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }));
         }
       }
+      const chartResizeObserver = new ResizeObserver(() => {
+        chart(trendPoints);
+        bestShareChart(bestSharePoints);
+      });
+      chartResizeObserver.observe($("chart"));
+      chartResizeObserver.observe(document.querySelector(".best-share-chart"));
       function minerIdentity(row) {
         const agent = row.userAgent || "Unknown";
         return row.extranonce1 ? agent + " · en1=" + row.extranonce1 : agent;
@@ -916,19 +1042,25 @@
           ]);
           text("hashrate", h[0]);
           text("hashunit", h[1]);
-          const networkHashrate = scaled(s.job.networkDifficulty * 4294967296 / 600, [
-            "H/s",
-            "KH/s",
-            "MH/s",
-            "GH/s",
-            "TH/s",
-            "PH/s",
-            "EH/s",
-            "ZH/s",
-          ]);
+          const networkHashrate = Number.isFinite(s.networkHashRate) && s.networkHashRate >= 0
+            ? scaled(s.networkHashRate, [
+                "H/s",
+                "KH/s",
+                "MH/s",
+                "GH/s",
+                "TH/s",
+                "PH/s",
+                "EH/s",
+                "ZH/s",
+              ])
+            : ["—", "H/s"];
           text("network-hashrate", networkHashrate[0]);
           text("network-hashunit", networkHashrate[1]);
           text("network-difficulty", diff(s.job.networkDifficulty));
+          const rewardAvailable = typeof s.job.rewardSatoshis === "number" &&
+            Number.isSafeInteger(s.job.rewardSatoshis) && s.job.rewardSatoshis >= 0;
+          text("reward", rewardAvailable ? btcFromSatoshis(s.job.rewardSatoshis) : "—");
+          text("reward-hint", s.job.fast ? "快速作业暂按区块补贴估算" : "当前模板奖励，含预计手续费");
           text("miners", s.connections);
           text("blocks", s.totals.blocks_accepted);
           text("best", diff(s.totals.best_difficulty));

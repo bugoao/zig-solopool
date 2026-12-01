@@ -22,6 +22,9 @@ class RpcProxy:
         self.longpoll_connections = set()
         self.template_transform = None
         self.submit_result = None
+        self.network_hashrate_result = None
+        self.reject_network_hashrate = threading.Event()
+        self.network_hashrate_params = []
         self.submit_started = threading.Event()
         self.release_submissions = threading.Event()
         self.release_submissions.set()
@@ -58,6 +61,11 @@ class RpcProxy:
                         raise RuntimeError("Injected submission outage")
                     if not is_submit and proxy.reject_templates.is_set():
                         raise RuntimeError("Injected template RPC outage")
+                    if method == "getnetworkhashps":
+                        with proxy.count_lock:
+                            proxy.network_hashrate_params.append(tuple(params))
+                        if proxy.reject_network_hashrate.is_set():
+                            raise RuntimeError("Injected network hashrate outage")
                     if is_longpoll:
                         with proxy.count_lock:
                             proxy.longpoll_connections.add(self.connection)
@@ -65,7 +73,12 @@ class RpcProxy:
                         with proxy.count_lock:
                             proxy.regular_gbt_calls += 1
                     submit_result = proxy.submit_result if is_submit else None
-                    result = submit_result(*params) if submit_result is not None else rpc(method, *params)
+                    if submit_result is not None:
+                        result = submit_result(*params)
+                    elif method == "getnetworkhashps" and proxy.network_hashrate_result is not None:
+                        result = proxy.network_hashrate_result
+                    else:
+                        result = rpc(method, *params)
                     if method == "getblocktemplate" and proxy.template_transform:
                         result = proxy.template_transform(result)
                     response = {"jsonrpc": "2.0", "id": request["id"], "result": result, "error": None}
