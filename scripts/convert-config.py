@@ -149,8 +149,10 @@ def convert(source, payout=None, network=None):
                 assign(FIELDS[key], value)
             elif key not in special and not key.startswith("_"):
                 ignored.append(key)
-        if values.get("BITCOIN_RPC_PORT"):
+        if "BITCOIN_RPC_PORT" in values:
             try:
+                if isinstance(values["BITCOIN_RPC_PORT"], bool):
+                    raise ValueError()
                 url = urllib.parse.urlsplit(result["bitcoind"]["rpc_url"])
                 port = int(values["BITCOIN_RPC_PORT"])
                 if not 1 <= port <= 65535:
@@ -168,8 +170,10 @@ def convert(source, payout=None, network=None):
                 ignored.append("BITCOIN_RPC_PORT")
         zmq = values.get("BITCOIN_ZMQ_HASHBLOCK_URL", values.get("BITCOIN_ZMQ_HOST", ""))
         result["bitcoind"]["zmq_block_urls"] = [zmq] if zmq else []
-        if values.get("DIFFICULTY_TARGET_SHARES_PER_MINUTE"):
+        if "DIFFICULTY_TARGET_SHARES_PER_MINUTE" in values:
             try:
+                if isinstance(values["DIFFICULTY_TARGET_SHARES_PER_MINUTE"], bool):
+                    raise ValueError()
                 frequency = float(values["DIFFICULTY_TARGET_SHARES_PER_MINUTE"])
                 if not math.isfinite(frequency) or frequency <= 0:
                     raise ValueError()

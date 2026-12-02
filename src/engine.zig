@@ -366,9 +366,16 @@ pub const Engine = struct {
     }
     pub fn start(e: *Engine) !void {
         try e.refresh("startup");
-        e.maintenance = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, maintenanceLoop, .{e});
-        e.longpoll = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, longpollLoop, .{e});
-        e.network_hashrate_thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, networkHashRateLoop, .{e});
+        try e.spawnWorkers({}, spawnEngineThread);
+    }
+    fn spawnWorkers(e: *Engine, context: anytype, comptime spawn: anytype) !void {
+        e.maintenance = try spawn(context, maintenanceLoop, .{e});
+        errdefer {
+            rt.stopping.store(true, .release);
+            e.join();
+        }
+        e.longpoll = try spawn(context, longpollLoop, .{e});
+        e.network_hashrate_thread = try spawn(context, networkHashRateLoop, .{e});
     }
     pub fn join(e: *Engine) void {
         if (e.network_hashrate_thread) |t| {
@@ -554,6 +561,74 @@ pub const Engine = struct {
         return .{ .hash = hash, .published = published };
     }
 };
+
+fn spawnEngineThread(_: void, comptime entry: anytype, args: anytype) !std.Thread {
+    return std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, entry, args);
+}
+
+const StartupThreadProbe = struct {
+    started: std.atomic.Value(bool) = .init(false),
+    stopped: std.atomic.Value(bool) = .init(false),
+
+    fn run(probe: *StartupThreadProbe) void {
+        probe.started.store(true, .release);
+        while (!rt.stopping.load(.acquire)) rt.sleep(1);
+        probe.stopped.store(true, .release);
+    }
+};
+
+const StartupThreadSpawner = struct {
+    calls: usize = 0,
+    fail_at: usize,
+    probes: [2]StartupThreadProbe = .{ .{}, .{} },
+
+    fn spawn(spawner: *StartupThreadSpawner, comptime _: anytype, _: anytype) !std.Thread {
+        const next_call = spawner.calls + 1;
+        if (next_call == spawner.fail_at) {
+            const deadline = rt.mono() + 5000;
+            while (true) {
+                var all_started = true;
+                for (spawner.probes[0..spawner.calls]) |*probe| {
+                    if (!probe.started.load(.acquire)) all_started = false;
+                }
+                if (all_started) return error.InjectedThreadSpawnFailure;
+                if (rt.mono() >= deadline) return error.StartupTestWorkerTimeout;
+                rt.sleep(1);
+            }
+        }
+        spawner.calls = next_call;
+        return std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, StartupThreadProbe.run, .{&spawner.probes[spawner.calls - 1]});
+    }
+};
+
+fn expectPartialStartupFailureJoinsWorkers(fail_at: usize) !void {
+    const prior_stopping = rt.stopping.swap(false, .acq_rel);
+    defer rt.stopping.store(prior_stopping, .release);
+
+    const fixtures = @import("job_tests.zig");
+    const c = fixtures.setup();
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var spawner: StartupThreadSpawner = .{ .fail_at = fail_at };
+
+    try std.testing.expectError(error.InjectedThreadSpawnFailure, e.spawnWorkers(&spawner, StartupThreadSpawner.spawn));
+    try std.testing.expect(rt.stopping.load(.acquire));
+    try std.testing.expectEqual(fail_at, spawner.calls + 1);
+    for (spawner.probes[0..spawner.calls]) |probe| {
+        try std.testing.expect(probe.started.load(.acquire));
+        try std.testing.expect(probe.stopped.load(.acquire));
+    }
+    try std.testing.expect(e.maintenance == null);
+    try std.testing.expect(e.longpoll == null);
+    try std.testing.expect(e.network_hashrate_thread == null);
+}
+
+test "Engine joins workers after partial startup spawn failure" {
+    try expectPartialStartupFailureJoinsWorkers(2);
+    try expectPartialStartupFailureJoinsWorkers(3);
+}
 
 test "duplicate P2P header does not publish a second fast job" {
     const fixtures = @import("job_tests.zig");

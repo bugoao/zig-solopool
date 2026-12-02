@@ -396,7 +396,7 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
         fake_peer.send("cmpctblock", bytes(malformed_header) + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb)[:-2])
         fake_peer.send("ping", b"12345678")
         assert fake_peer.pong_received.wait(5), "P2P reader did not continue after discarding compact-block body"
-        assert not public("/api/stats")["job"]["fast"]
+        until(lambda: not public("/api/stats")["job"]["fast"], description="GBT takeover after ping")
         assert any(p["peer"] == fake_peer.endpoint and p["state"] == "ready" for p in manage("peers"))
         manage("peers?peer=" + fake_peer.endpoint, "DELETE")
         checked("invalid_parent_header_is_rejected_and_compact_body_is_discarded")

@@ -1,7 +1,12 @@
 """Verify CI receipts exclude configs, wallets, state and development sessions."""
 import importlib.util
 import json
+import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -54,6 +59,47 @@ class CollectionTests(unittest.TestCase):
                 self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 12)
             finally:
                 ci.ROOT = old_root
+
+
+class ProcessTreeTests(unittest.TestCase):
+    def test_run_timeout_terminates_harness_descendants(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            heartbeat = root / "heartbeat"
+            child_pid = root / "child.pid"
+            harness = root / "spawn_child.py"
+            harness.write_text(
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "if sys.argv[1] == 'child':\n"
+                "    path = Path(sys.argv[2])\n"
+                "    while True:\n"
+                "        path.write_text(str(time.time_ns()))\n"
+                "        time.sleep(0.05)\n"
+                "else:\n"
+                "    child = subprocess.Popen([sys.executable, __file__, 'child', sys.argv[2]])\n"
+                "    Path(sys.argv[3]).write_text(str(child.pid))\n"
+                "    time.sleep(60)\n",
+                encoding="utf-8")
+            old_root = ci.ROOT
+            ci.ROOT = root
+            pid = None
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    ci.run([sys.executable, harness, "parent", heartbeat, child_pid],
+                           "timeout-process-tree", timeout=3)
+                pid = int(child_pid.read_text(encoding="utf-8"))
+                first = heartbeat.read_text(encoding="utf-8")
+                time.sleep(0.25)
+                self.assertEqual(first, heartbeat.read_text(encoding="utf-8"),
+                                 "descendant kept running after the harness timed out")
+            finally:
+                ci.ROOT = old_root
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__": unittest.main(verbosity=2)

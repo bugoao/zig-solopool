@@ -125,7 +125,7 @@ pub const Server = struct {
             }
             s.acceptClient(stream) catch |err| {
                 rt.close(stream);
-                rt.warn("Stratum connection failed", .{ .peer = stream.socket.address, .reason = @errorName(err) });
+                if (err != error.ConnectionLimitReached) rt.warn("Stratum connection failed", .{ .peer = stream.socket.address, .reason = @errorName(err) });
             };
         }
     }
@@ -158,6 +158,7 @@ pub const Server = struct {
         s.mutex.lock();
         defer s.mutex.unlock();
         if (!s.listening.load(.acquire)) return error.ServerStopping;
+        try s.ensureClientCapacity();
         try rt.tcpNoDelay(stream);
         try net.nonblocking(stream);
         const nonce = try s.nextExtranonceLocked();
@@ -175,6 +176,9 @@ pub const Server = struct {
         errdefer _ = s.clients.remove(id);
         s.poller.?.wake();
         rt.log("miner connected", .{ .peer = stream.socket.address, .connections = s.clients.count() });
+    }
+    fn ensureClientCapacity(s: *Server) !void {
+        if (s.clients.count() >= s.config.stratum.connection_limit) return error.ConnectionLimitReached;
     }
     fn closeClient(s: *Server, c: *Client) void {
         // Removing under the registry lock waits for any in-flight broadcast.
@@ -300,6 +304,7 @@ const Client = struct {
 
     fn init(server: *Server, stream: rt.Stream, id: u64, nonce: u64) !Client {
         var c: Client = .{ .server = server, .stream = stream, .id = id, .nonce = nonce, .queue = try rt.alloc.alloc(Frame, server.config.stratum.send_queue_capacity), .input = rt.List(u8).init(rt.alloc), .assignments = rt.List(Assignment).init(rt.alloc), .seen = std.AutoHashMap(btc.Hash, Seen).init(rt.alloc), .diff = server.config.difficulty.default, .started = rt.mono() };
+        errdefer c.deinit();
         for (0..server.config.stratum.extranonce1_size) |i| c.ex1[i] = @truncate(nonce >> @as(u6, @intCast(i * 8)));
         const text = try btc.hex(rt.alloc, c.ex1[0..server.config.stratum.extranonce1_size]);
         defer rt.alloc.free(text);
@@ -860,6 +865,37 @@ test "eight-byte extranonce allocation wraps without overflowing" {
     defer server.deinit();
     server.next_extranonce = std.math.maxInt(u64);
     try std.testing.expectEqual(@as(u64, 0), try server.nextExtranonceLocked());
+}
+
+test "connection admission rejects clients before allocating per-client state" {
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .connection_limit = 2 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var placeholder: Client = undefined;
+
+    try server.ensureClientCapacity();
+    try server.clients.put(1, &placeholder);
+    try server.ensureClientCapacity();
+    try server.clients.put(2, &placeholder);
+    try std.testing.expectError(error.ConnectionLimitReached, server.ensureClientCapacity());
+    try std.testing.expectEqual(@as(usize, 2), server.clients.count());
+}
+
+test "client initialization frees its queue when extranonce formatting fails" {
+    rt.io = std.testing.io;
+    const base_allocator = rt.alloc;
+    var failing = std.testing.FailingAllocator.init(base_allocator, .{ .fail_index = 1 });
+    rt.alloc = failing.allocator();
+    defer rt.alloc = base_allocator;
+    const config: Config = .{};
+    var server = Server.init(&config, undefined, undefined, undefined);
+
+    try std.testing.expectError(error.OutOfMemory, Client.init(&server, undefined, 1, 1));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try std.testing.expectEqual(failing.allocations, failing.deallocations);
+    server.deinit();
 }
 
 test "reactor input buffering handles fragmented and pipelined requests with a fairness budget" {

@@ -10,6 +10,7 @@ pub const Config = struct {
         extranonce2_size: u8 = 8,
         // Accepted only for compatibility with old configs; the value is ignored.
         max_connections: ?u64 = null,
+        connection_limit: u32 = 1024,
         max_message_bytes: u32 = 65536,
         send_queue_capacity: u32 = 64,
         write_timeout_secs: u32 = 5,
@@ -45,7 +46,7 @@ pub const Config = struct {
         if (n == .mainnet and !c.coinbase.segwit_commitment) return error.MainnetRequiresSegwitCommitment;
         if (c.bitcoind.rpc_url.len == 0 or (c.bitcoind.rpc_cookie_file.len == 0 and (c.bitcoind.rpc_user.len == 0 or c.bitcoind.rpc_password.len == 0))) return error.RpcCredentialsRequired;
         if (c.stratum.extranonce1_size < 1 or c.stratum.extranonce1_size > 8 or c.stratum.extranonce2_size < 1 or c.stratum.extranonce2_size > 8) return error.InvalidExtranonceSize;
-        if (c.stratum.max_message_bytes < 1024 or c.stratum.max_message_bytes > 1048576 or c.stratum.send_queue_capacity < 4 or c.stratum.send_queue_capacity > 4096 or c.stratum.write_timeout_secs < 1 or c.stratum.write_timeout_secs > 300) return error.InvalidStratumLimits;
+        if (c.stratum.connection_limit < 1 or c.stratum.connection_limit > 4096 or c.stratum.max_message_bytes < 1024 or c.stratum.max_message_bytes > 1048576 or c.stratum.send_queue_capacity < 4 or c.stratum.send_queue_capacity > 4096 or c.stratum.write_timeout_secs < 1 or c.stratum.write_timeout_secs > 300) return error.InvalidStratumLimits;
         if (c.stratum.clean_broadcast_timeout_ms < 100 or c.stratum.clean_broadcast_timeout_ms > 30000 or c.stratum.late_share_grace_ms > 30000 or c.stratum.listen_port == 0 or (c.api.enabled and c.api.listen_port == 0)) return error.InvalidStratumLimits;
         _ = try addr.decode(c.coinbase.address, n);
         if (c.coinbase.message.len > 80 or c.runtime.keep_old_jobs > 64 or c.runtime.max_retired_jobs < 1 or c.runtime.max_retired_jobs > 64 or c.runtime.max_share_keys < 64 or c.runtime.max_share_keys > 1048576 or c.runtime.max_pending_blocks < 1 or c.runtime.max_pending_blocks > 4096) return error.InvalidRuntimeLimits;
@@ -123,4 +124,19 @@ test "legacy connection counts do not restrict config or extranonce size" {
         c.stratum.max_connections = legacy_limit;
         try c.validate();
     }
+}
+
+test "Stratum connection limit has a finite validated range" {
+    var c: Config = .{
+        .network = "regtest",
+        .bitcoind = .{ .rpc_user = "test", .rpc_password = "test" },
+        .coinbase = .{ .address = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn" },
+    };
+    try c.validate();
+    c.stratum.connection_limit = 0;
+    try std.testing.expectError(error.InvalidStratumLimits, c.validate());
+    c.stratum.connection_limit = 4096;
+    try c.validate();
+    c.stratum.connection_limit = 4097;
+    try std.testing.expectError(error.InvalidStratumLimits, c.validate());
 }

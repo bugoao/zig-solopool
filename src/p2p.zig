@@ -109,7 +109,9 @@ pub fn publicIp(address: std.Io.net.IpAddress) bool {
         .ip6 => |ip| {
             // Only globally routable unicast. Excludes mapped, local and documentation ranges.
             const b = ip.bytes;
-            return b[0] & 0xe0 == 0x20 and !(b[0] == 0x20 and b[1] == 1 and b[2] == 0x0d and b[3] == 0xb8);
+            return b[0] & 0xe0 == 0x20 and
+                !(b[0] == 0x20 and b[1] == 1 and b[2] == 0x0d and b[3] == 0xb8) and
+                !(b[0] == 0x3f and b[1] == 0xff and b[2] & 0xf0 == 0);
         },
     }
 }
@@ -698,6 +700,29 @@ test "discovery rejects malformed tails and filters private addresses" {
     defer a.free(filtered);
     try std.testing.expectEqual(@as(usize, 0), filtered.len);
     try std.testing.expectError(error.Truncated, addressesInScope(a, "addr", bytes[0..30], 1795889000000, false));
+}
+
+test "discovery filters the IPv6 documentation prefix and keeps global IPv6" {
+    const a = std.testing.allocator;
+    var bytes: [31]u8 = @splat(0);
+    bytes[0] = 1;
+    std.mem.writeInt(u32, bytes[1..5], 1795889000, .little);
+    std.mem.writeInt(u64, bytes[5..13], 9, .little);
+    std.mem.writeInt(u16, bytes[29..31], 8333, .big);
+
+    for ([_][]const u8{ "3fff::1", "3fff:f::1" }) |text| {
+        const ip = try std.Io.net.IpAddress.parse(text, 0);
+        @memcpy(bytes[13..29], &ip.ip6.bytes);
+        const filtered = try addressesInScope(a, "addr", &bytes, 1795889000000, false);
+        defer a.free(filtered);
+        try std.testing.expectEqual(@as(usize, 0), filtered.len);
+    }
+
+    const global = try std.Io.net.IpAddress.parse("2606:4700::1111", 0);
+    @memcpy(bytes[13..29], &global.ip6.bytes);
+    const accepted = try addressesInScope(a, "addr", &bytes, 1795889000000, false);
+    defer a.free(accepted);
+    try std.testing.expectEqual(@as(usize, 1), accepted.len);
 }
 
 test "peer retry window survives brief sessions and resets after a stable minute" {

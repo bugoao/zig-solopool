@@ -24,6 +24,7 @@
     "listen_port": 3333,
     "extranonce1_size": 4,
     "extranonce2_size": 8,
+    "connection_limit": 1024,
     "max_message_bytes": 65536,
     "send_queue_capacity": 64,
     "write_timeout_secs": 5,

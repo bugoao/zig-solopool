@@ -49,6 +49,12 @@ pub const Submitter = struct {
         rt.alloc.free(c.bytes);
         rt.alloc.destroy(c);
     }
+    fn finish(s: *Submitter, c: *Candidate) void {
+        s.mutex.lock();
+        _ = s.known.remove(c.hash);
+        s.mutex.unlock();
+        s.destroy(c);
+    }
     /// Takes ownership of bytes on success. Hash de-duplication spans connections.
     pub fn enqueue(s: *Submitter, bytes: []u8, height: u32, identity: metrics.Identity) !void {
         if (bytes.len < 81 or bytes.len > 4000000) return error.InvalidCandidate;
@@ -177,7 +183,7 @@ pub const Submitter = struct {
                 break :blk false;
             };
             if (done) {
-                s.destroy(c);
+                s.finish(c);
             } else {
                 c.due = rt.mono() + if (c.attempts < 4) @as(i64, 200) * c.attempts else 10000;
                 s.mutex.lock();
@@ -197,3 +203,35 @@ pub const Submitter = struct {
         };
     }
 };
+
+test "completed block submissions release dedup hashes while retries retain them" {
+    const previous_allocator = rt.alloc;
+    rt.alloc = std.testing.allocator;
+    defer rt.alloc = previous_allocator;
+
+    var submitter = Submitter{
+        .config = undefined,
+        .rpc = undefined,
+        .engine = undefined,
+        .stats = undefined,
+        .pending = rt.List(*Candidate).init(rt.alloc),
+        .known = std.AutoHashMap(btc.Hash, void).init(rt.alloc),
+        .pending_dir = undefined,
+        .failed_dir = undefined,
+    };
+    defer submitter.pending.deinit();
+    defer submitter.known.deinit();
+
+    const bytes = try rt.alloc.alloc(u8, 81);
+    @memset(bytes, 0);
+    const hash = btc.hash(bytes[0..80]);
+    const candidate = try rt.alloc.create(Candidate);
+    candidate.* = .{ .bytes = bytes, .hash = hash, .height = 1, .identity = .{} };
+    try submitter.known.put(hash, {});
+
+    // A candidate remains deduplicated through in-flight work and retries.
+    try std.testing.expect(submitter.known.contains(hash));
+    // The terminal completion path destroys the candidate and releases its key.
+    submitter.finish(candidate);
+    try std.testing.expect(!submitter.known.contains(hash));
+}

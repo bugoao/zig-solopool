@@ -142,6 +142,18 @@ class ConversionTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 converter.convert(self.environment(DIFFICULTY_DEFAULT=value), PAYOUT)
 
+    def test_zero_and_boolean_special_numeric_settings_are_rejected(self):
+        for key in ("BITCOIN_RPC_PORT", "DIFFICULTY_TARGET_SHARES_PER_MINUTE"):
+            for value in (0, "0", False, ""):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    converter.convert(self.environment(**{key: value}), PAYOUT)
+        source = self.source("zero-special-settings.json", json.dumps(self.environment(
+            BITCOIN_RPC_PORT=0, DIFFICULTY_TARGET_SHARES_PER_MINUTE=0)))
+        result, output = self.invoke(source, None, "--payout", PAYOUT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(output.exists())
+        self.assertIn("Invalid BITCOIN_RPC_URL or BITCOIN_RPC_PORT", result.stderr)
+
     def test_rejects_incorrect_structural_types(self):
         for section, value in (("api", "false"), ("p2p", None), ("stratum", []),
                                ("bitcoind", {"zmq_block_urls": "tcp://localhost:28332"})):

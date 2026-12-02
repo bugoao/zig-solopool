@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+import signal
 import shutil
 import subprocess
 import sys
@@ -71,11 +72,58 @@ def run(command, name, timeout=900):
     logs.mkdir(parents=True, exist_ok=True)
     print("RUN", name, flush=True)
     with (logs / (name + ".log")).open("wb") as log:
-        result = subprocess.run([str(part) for part in command], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+        args = [str(part) for part in command]
+        options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                   else {"start_new_session": True})
+        process = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, **options)
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(process)
+            raise
     output = (logs / (name + ".log")).read_text(encoding="utf-8", errors="replace")
     print(output[-10000:], flush=True)
-    if result.returncode:
-        raise RuntimeError(f"{name} failed with exit code {result.returncode}")
+    if returncode:
+        raise RuntimeError(f"{name} failed with exit code {returncode}")
+
+
+def _terminate_process_tree(process):
+    """Stop the timed-out harness and all descendants it owns."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        process.wait()
+        return
+
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    # The harness may have exited on SIGTERM while one of its descendants
+    # ignored it, so clean up the process group even after wait() succeeds.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    process.wait()
 
 
 def collect(destination):
