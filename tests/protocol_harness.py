@@ -139,6 +139,7 @@ class LocalPeer:
         self.listener.settimeout(0.2)
         self.endpoint = f"127.0.0.1:{self.listener.getsockname()[1]}"
         self.ready = threading.Event()
+        self.pong_received = threading.Event()
         self.stopping = threading.Event()
         self.lock = threading.Lock()
         self.socket = None
@@ -154,6 +155,20 @@ class LocalPeer:
             raise AssertionError("Scripted P2P peer did not complete handshake")
         with self.lock:
             self.socket.sendall(self.frame(command, payload))
+
+    def send_prefix(self, command, payload, prefix_len):
+        if not self.ready.wait(5):
+            raise AssertionError("Scripted P2P peer did not complete handshake")
+        if prefix_len < 0 or prefix_len > len(payload):
+            raise ValueError("invalid P2P payload prefix length")
+        frame = self.frame(command, payload)
+        with self.lock:
+            self.socket.sendall(frame[:24 + prefix_len])
+        return frame[24 + prefix_len:]
+
+    def send_remainder(self, remainder):
+        with self.lock:
+            self.socket.sendall(remainder)
 
     def run(self):
         while not self.stopping.is_set():
@@ -192,6 +207,8 @@ class LocalPeer:
                             self.ready.set()
                         elif command == b"ping":
                             stream.sendall(self.frame("pong", payload))
+                        elif command == b"pong":
+                            self.pong_received.set()
             except OSError:
                 pass
             finally:

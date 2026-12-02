@@ -34,6 +34,7 @@ class PeerServer:
         self.address_prelude = address_prelude
         self.stopping = threading.Event()
         self.ready = threading.Event()
+        self.pong_received = threading.Event()
         self.lock = threading.Lock()
         self.streams = []
         self.threads = []
@@ -106,7 +107,9 @@ class PeerServer:
                         elif fault == "truncated_inv":
                             stream.sendall(LocalPeer.frame("inv", b"\x01"))
                         elif fault == "truncated_compact":
-                            stream.sendall(LocalPeer.frame("cmpctblock", bytes(89)))
+                            compact = bytearray(LocalPeer.frame("cmpctblock", bytes(89)))
+                            compact[20:24] = bytes(4)
+                            stream.sendall(compact + LocalPeer.frame("ping", bytes(8)))
                     elif command == b"getaddr":
                         self.getaddr_count += 1
                         if fault == "discovery_stall":
@@ -115,6 +118,8 @@ class PeerServer:
                         stream.sendall(prelude + LocalPeer.frame(self.address_command, self.addresses))
                     elif command == b"ping":
                         stream.sendall(LocalPeer.frame("pong", payload))
+                    elif command == b"pong":
+                        self.pong_received.set()
         except OSError:
             pass
         finally:

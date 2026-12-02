@@ -35,21 +35,29 @@ def invalid_snapshots(args, core, evidence, original):
     path = work / "config.local.json"
     path.write_text(json.dumps(config))
     state_path = work / "p2p-fast-auto.json"
-    for name in ("version", "label_length", "candidate_scope", "candidate_limit", "duplicate_record"):
+    for name in ("version", "label_length", "duplicate_record"):
         broken = json.loads(original)
         if name == "version": broken["version"] = 999
         elif name == "label_length": broken["records"][0]["peer"]["len"] = 257
-        elif name == "candidate_limit": broken["candidates"] = broken["candidates"][:1] * 4097
-        elif name == "duplicate_record": broken["records"].append(broken["records"][0])
-        else:
-            text = "8.8.8.8:8333"
-            broken["candidates"][0]["peer"] = {"data": list(text.encode()) + [0] * (256 - len(text)), "len": len(text)}
+        else: broken["records"].append(broken["records"][0])
         state_path.write_text(json.dumps(broken))
         result = subprocess.run([str(args.pool.resolve()), "--config", str(path), "--run-for", "3"], capture_output=True, timeout=15)
         assert result.returncode != 0 and b"InvalidPeerState" in result.stderr, result.stderr[-1000:]
         assert json.loads(state_path.read_text()) == broken
         core.drain_longpolls()
         evidence.check("persisted_" + name + "_fails_closed")
+
+    state_path.write_text(original)
+    address_path = work / "p2p-fast-addresses.json"
+    for name in ("candidate_scope", "candidate_limit"):
+        candidates = [{"peer": "8.8.8.8:18444", "time_ms": int(time.time() * 1000)}]
+        if name == "candidate_limit": candidates *= 4097
+        address_path.write_text(json.dumps(candidates))
+        result = subprocess.run([str(args.pool.resolve()), "--config", str(path), "--run-for", "3"], capture_output=True, timeout=15)
+        assert result.returncode == 0, result.stderr[-1000:]
+        assert json.loads(address_path.read_text()) == []
+        core.drain_longpolls()
+        evidence.check("persisted_" + name + "_cache_sanitized")
 
 
 def run(args):
@@ -91,7 +99,7 @@ def run(args):
             "verack_first": "InvalidHandshake", "duplicate_version": "InvalidPeerVersion",
             "old_version": "InvalidPeerVersion", "bad_ping": "InvalidPing",
             "bad_headers": "NonCanonicalCompactSize", "truncated_inv": "Truncated",
-            "truncated_compact": "TruncatedCompactBlock", "handshake_stall": "P2pHandshakeTimeout",
+            "truncated_compact": "IgnoredCompactBody", "handshake_stall": "P2pHandshakeTimeout",
         }
         fault_cases = [(number % 2, fault, expected) for number, (fault, expected) in enumerate(faults.items())]
         complement = [(1 - number % 2, fault, expected) for number, (fault, expected) in enumerate(faults.items())]
@@ -102,6 +110,16 @@ def run(args):
             config["p2p"]["enabled"] = True
             config["bitcoind"]["p2p_fast_peer"] = peer.endpoint
             pool = Pool(args.pool, evidence.directory / (fault + ("-v6" if ipv6 else "-v4")), config, duration=90, console_control=True)
+            if expected == "IgnoredCompactBody":
+                until(lambda: any(p["isActive"] for p in pool.manage("peers")), description="peer handshake before truncated compact body")
+                assert peer.pong_received.wait(5), "truncated compact body prevented the following ping from being handled"
+                status = next(p for p in pool.manage("peers") if p["peer"] == peer.endpoint)
+                assert status["state"] == "ready" and not status["lastError"], status
+                pool.stop(); pool.close(); pool = None
+                peer.close(); peer = None
+                core.drain_longpolls()
+                evidence.check("fast_header_only_discards_unchecked_compact_body")
+                continue
             until(lambda: any(p["lastError"] == expected for p in pool.manage("peers")), timeout=25, description=fault)
             assert pool.get("/readyz")["ready"]
             peer.fault = None

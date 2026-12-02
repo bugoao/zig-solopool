@@ -4,6 +4,7 @@ const btc = @import("bitcoin.zig");
 const Network = @import("address.zig").Network;
 const Engine = @import("engine.zig").Engine;
 const Label = @import("metrics.zig").Label;
+const discovery_timeout_ms: i64 = 8000;
 
 fn peerStartHeight(payload: []const u8) ?i32 {
     var cursor: btc.Cursor = .{ .bytes = payload, .pos = 80 };
@@ -381,6 +382,10 @@ pub const Peer = struct {
         const started = rt.mono();
         const tcp_started = std.Io.Timestamp.now(rt.io, .awake).nanoseconds;
         const stream = try rt.connectBounded(p.endpoint.host, p.endpoint.port, 5000);
+        rt.tcpNoDelay(stream) catch |err| {
+            rt.close(stream);
+            return err;
+        };
         p.mutex.lock();
         if (p.stopped.load(.acquire) or rt.stopping.load(.acquire)) {
             p.mutex.unlock();
@@ -412,10 +417,11 @@ pub const Peer = struct {
         var last_request: i64 = 0;
         var headers_pending = false;
         var discovery_messages: usize = 0;
+        var discard_remaining: usize = 0;
         p.header_locator = null;
         while (!p.stopped.load(.acquire) and !rt.stopping.load(.acquire)) {
             if (!ready and rt.mono() - started > 15000) return error.P2pHandshakeTimeout;
-            if (discovery and rt.mono() - started > 10000) {
+            if (discovery and rt.mono() - started > discovery_timeout_ms) {
                 if (ready and found.?.items.len > 0) return;
                 return error.P2pHandshakeTimeout;
             }
@@ -430,14 +436,47 @@ pub const Peer = struct {
                 return err;
             };
             if (n == 0) return error.EndOfStream;
-            if (buffer.items.len + n > 4032768) return error.P2pMessageTooLarge;
-            try buffer.appendSlice(scratch[0..n]);
+            var input_offset: usize = 0;
+            if (discard_remaining > 0) {
+                const discarded = @min(discard_remaining, n);
+                discard_remaining -= discarded;
+                input_offset = discarded;
+                if (discard_remaining > 0) continue;
+            }
+            if (input_offset < n) {
+                const remaining = n - input_offset;
+                if (buffer.items.len + remaining > 4032768) return error.P2pMessageTooLarge;
+                try buffer.appendSlice(scratch[input_offset..n]);
+            }
             var offset: usize = 0;
             while (buffer.items.len - offset >= 24) {
                 const head = buffer.items[offset..][0..24];
                 const cmd = try command(head, p.network);
                 const length = std.mem.readInt(u32, head[16..20], .little);
-                if (buffer.items.len - offset < 24 + @as(usize, length)) break;
+                const available = buffer.items.len - offset - 24;
+                const early_block = ready and !discovery and
+                    ((std.mem.eql(u8, cmd, "block") or std.mem.eql(u8, cmd, "cmpctblock")) and length >= 80);
+                if (early_block and available >= 80) {
+                    var header: [80]u8 = undefined;
+                    @memcpy(&header, buffer.items[offset + 24 ..][0..80]);
+                    try p.announce(header);
+                    discard_remaining = discardFramePayloadRemainder(&buffer, offset, length, 80);
+                    offset = 0;
+                    if (discard_remaining > 0) break;
+                    continue;
+                }
+                if (ready and !discovery and std.mem.eql(u8, cmd, "headers")) {
+                    const payload_available = @min(available, @as(usize, length));
+                    const partial_payload = buffer.items[offset + 24 ..][0..payload_available];
+                    if (firstHeadersHeader(partial_payload)) |early| {
+                        try p.announce(early.header);
+                        discard_remaining = discardFramePayloadRemainder(&buffer, offset, length, early.prefix_len);
+                        offset = 0;
+                        if (discard_remaining > 0) break;
+                        continue;
+                    }
+                }
+                if (available < @as(usize, length)) break;
                 const payload = buffer.items[offset + 24 ..][0..length];
                 if (!checksumValid(head, payload)) return error.P2pChecksumMismatch;
                 if (discovery) {
@@ -488,7 +527,7 @@ pub const Peer = struct {
                 } else if (ready and !discovery and std.mem.eql(u8, cmd, "headers")) {
                     try p.headers(payload);
                 } else if (ready and !discovery and std.mem.eql(u8, cmd, "cmpctblock")) {
-                    try p.announce(try compactHeader(payload));
+                    _ = try compactHeader(payload);
                 } else if (ready and !discovery and std.mem.eql(u8, cmd, "inv")) {
                     if (try blockInventory(payload)) headers_pending = true;
                 }
@@ -525,8 +564,30 @@ pub const Peer = struct {
         if (p.engine.activity.contains(result.hash)) p.header_locator = result.hash;
     }
 };
-/// Validate every BIP152 differential index and complete prefilled transaction
-/// before allowing a compact-block header to reach the speculative job path.
+const EarlyHeader = struct { header: [80]u8, prefix_len: usize };
+fn firstHeadersHeader(payload: []const u8) ?EarlyHeader {
+    var cursor: btc.Cursor = .{ .bytes = payload };
+    const count = cursor.compact() catch return null;
+    if (count == 0 or count > 2000) return null;
+    const bytes = cursor.take(80) catch return null;
+    var header: [80]u8 = undefined;
+    @memcpy(&header, bytes);
+    return .{ .header = header, .prefix_len = cursor.pos };
+}
+fn discardFramePayloadRemainder(buffer: *rt.List(u8), offset: usize, length: usize, prefix_len: usize) usize {
+    std.debug.assert(prefix_len <= length);
+    const prefix_end = offset + 24 + prefix_len;
+    std.debug.assert(prefix_end <= buffer.items.len);
+    const body_len = length - prefix_len;
+    const buffered_after_prefix = buffer.items.len - prefix_end;
+    const discarded = @min(body_len, buffered_after_prefix);
+    const tail_start = prefix_end + discarded;
+    const tail_len = buffer.items.len - tail_start;
+    std.mem.copyForwards(u8, buffer.items[0..tail_len], buffer.items[tail_start..]);
+    buffer.shrinkRetainingCapacity(tail_len);
+    return body_len - discarded;
+}
+/// Validate every BIP152 differential index and complete prefilled transaction.
 pub fn compactHeader(payload: []const u8) ![80]u8 {
     if (payload.len < 90) return error.TruncatedCompactBlock;
     var cursor: btc.Cursor = .{ .bytes = payload, .pos = 88 };
@@ -581,6 +642,44 @@ test "P2P framing verifies magic, checksum and command padding" {
     try std.testing.expectError(error.P2pMagicMismatch, command(bytes[0..24], .mainnet));
     bytes[9] = 'x';
     try std.testing.expectError(error.InvalidP2pCommand, command(bytes[0..24], .regtest));
+}
+
+test "headers fast path accepts the first complete 80-byte header before its transaction count" {
+    var payload: [81]u8 = undefined;
+    payload[0] = 1;
+    for (payload[1..], 0..) |*byte, i| byte.* = @truncate(i);
+    const early = firstHeadersHeader(&payload).?;
+    try std.testing.expectEqualSlices(u8, payload[1..], &early.header);
+    try std.testing.expectEqual(@as(usize, 81), early.prefix_len);
+    try std.testing.expect(firstHeadersHeader(payload[0..80]) == null);
+}
+
+test "headers fast path ignores empty, oversized and noncanonical counts" {
+    var payload: [83]u8 = @splat(0);
+    try std.testing.expect(firstHeadersHeader(&payload) == null);
+    payload[0] = 0xfd;
+    std.mem.writeInt(u16, payload[1..3], 2001, .little);
+    try std.testing.expect(firstHeadersHeader(&payload) == null);
+    std.mem.writeInt(u16, payload[1..3], 1, .little);
+    try std.testing.expect(firstHeadersHeader(&payload) == null);
+}
+
+test "P2P fast frame draining preserves following frames and bounds retained data" {
+    var coalesced = rt.List(u8).init(std.testing.allocator);
+    defer coalesced.deinit();
+    var bytes: [24 + 83 + 4]u8 = @splat(0);
+    @memset(bytes[24 + 80 .. 24 + 83], 1);
+    @memset(bytes[24 + 83 ..], 2);
+    try coalesced.appendSlice(&bytes);
+    try std.testing.expectEqual(@as(usize, 0), discardFramePayloadRemainder(&coalesced, 0, 83, 80));
+    try std.testing.expectEqualSlices(u8, bytes[24 + 83 ..], coalesced.items);
+
+    var partial = rt.List(u8).init(std.testing.allocator);
+    defer partial.deinit();
+    const prefix: [24 + 80 + 3]u8 = @splat(0);
+    try partial.appendSlice(&prefix);
+    try std.testing.expectEqual(@as(usize, 7), discardFramePayloadRemainder(&partial, 0, 90, 80));
+    try std.testing.expectEqual(@as(usize, 0), partial.items.len);
 }
 test "discovery rejects malformed tails and filters private addresses" {
     const a = std.testing.allocator;

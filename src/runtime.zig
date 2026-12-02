@@ -55,6 +55,9 @@ pub fn boolean(v: std.json.Value, fallback: bool) bool {
 pub fn readFile(a: Allocator, path: []const u8, limit: usize) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
 }
+pub fn readFileUnbounded(a: Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+}
 pub fn mkdir(path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, path);
 }
@@ -154,6 +157,11 @@ fn logString(writer: *std.Io.Writer, value: []const u8) !void {
 }
 
 pub const Stream = std.Io.net.Stream;
+pub fn tcpNoDelay(stream: Stream) !void {
+    if (@import("builtin").os.tag == .windows) return;
+    const enabled: c_int = 1;
+    try std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&enabled));
+}
 pub fn hostName(host: []const u8) std.Io.net.HostName.ValidateError!std.Io.net.HostName {
     // Docker DNS accepts underscores in container/service labels. Keep Zig's
     // label and length checks, then resolve the original name unchanged.
@@ -236,6 +244,7 @@ test "connect supports a loopback stream endpoint" {
 
     const stream = try connect("127.0.0.1", listener.socket.address.getPort(), 1000);
     defer close(stream);
+    try tcpNoDelay(stream);
     const accepted = try listener.accept(io);
     defer close(accepted);
 }

@@ -511,6 +511,8 @@ pub const Engine = struct {
     }
     /// No RPC or miner socket writes in the speculative header path.
     pub fn fastHeader(e: *Engine, h: [80]u8, peer: []const u8) !FastHeaderResult {
+        e.refresh_mutex.lock();
+        defer e.refresh_mutex.unlock();
         const network = try e.config.chain();
         const hash = btc.hash(&h);
         const version = std.mem.readInt(u32, h[0..4], .little);
@@ -520,9 +522,11 @@ pub const Engine = struct {
         const pow_limit = if (network == .regtest) (@as(u256, 1) << 255) - 1 else (@as(u256, 1) << 224) - 1;
         if (proof_target > pow_limit or !btc.meets(hash, proof_target) or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return .{ .hash = hash, .published = false };
         e.activity.remember(hash, peer);
-        e.refresh_mutex.lock();
-        defer e.refresh_mutex.unlock();
         e.mutex.lock();
+        if (e.current) |current| if (current.fast and std.mem.eql(u8, &current.prev, &hash)) {
+            e.mutex.unlock();
+            return .{ .hash = hash, .published = false };
+        };
         const verified = if (e.verified) |v| v.retain() else {
             e.mutex.unlock();
             return .{ .hash = hash, .published = false };
@@ -550,6 +554,50 @@ pub const Engine = struct {
         return .{ .hash = hash, .published = published };
     }
 };
+
+test "duplicate P2P header does not publish a second fast job" {
+    const fixtures = @import("job_tests.zig");
+    var c = fixtures.setup();
+    c.p2p.allow_regtest_fast = true;
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    try e.applyResponse(parsed.value, "startup", e.failure_epoch);
+
+    const current = e.current.?;
+    var header: [80]u8 = @splat(0);
+    std.mem.writeInt(u32, header[0..4], 0x20000000, .little);
+    @memcpy(header[4..36], &current.prev);
+    std.mem.writeInt(u32, header[68..72], current.min_time, .little);
+    std.mem.writeInt(u32, header[72..76], current.bits, .little);
+    const target = try btc.target(current.bits);
+    var found = false;
+    for (0..1000) |nonce| {
+        std.mem.writeInt(u32, header[76..80], @intCast(nonce), .little);
+        if (btc.meets(btc.hash(&header), target)) {
+            found = true;
+            break;
+        }
+    }
+    try std.testing.expect(found);
+
+    const first = try e.fastHeader(header, "8.8.8.8:8333");
+    try std.testing.expect(first.published);
+    const published_id = e.current.?.id;
+    const epoch = e.epoch;
+    const duplicate = try e.fastHeader(header, "1.1.1.1:8333");
+    try std.testing.expect(!duplicate.published);
+    try std.testing.expectEqual(published_id, e.current.?.id);
+    try std.testing.expectEqual(epoch, e.epoch);
+    var arena = std.heap.ArenaAllocator.init(rt.alloc);
+    defer arena.deinit();
+    const events = try e.activity.snapshot(arena.allocator(), .management, 64);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("8.8.8.8:8333", events[0].peer.?);
+}
 
 const TestNotification = struct {
     job_id: u64 = 0,

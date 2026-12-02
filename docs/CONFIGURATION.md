@@ -165,7 +165,7 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `max_pending_blocks` | `256` | 待提交区块预算 |
 | `stats_interval_secs` | `30` | 统计采样与保存间隔 |
 
-服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。升级时自动读取 v1 节点状态及旧固定列表镜像，随后写为 v2。已存在的黑名单保留地址，原因和时间标为未知。如需回退到仅支持 v1 的版本，恢复升级前的数据备份。
+服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。升级时自动读取 v1/v2 节点状态及旧固定列表镜像，随后写为 v3；旧状态中的候选会迁移到地址缓存。已存在的黑名单保留地址，原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
 
 ## 配置转换
 

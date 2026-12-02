@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from queue import Empty, Queue
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -352,11 +353,12 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
         _, fast_hash, cb, fast_header = miner.solve(current, extra_seed=11)
         fake_peer.send("headers", b"\x01" + invalid_header + b"\x00")
         header_received_at = time.perf_counter()
-        fake_peer.send("headers", b"\x01" + fast_header + b"\x00")
+        header_remainder = fake_peer.send_prefix("headers", b"\x01" + fast_header + b"\x00", 81)
         fast_job = miner.wait_job(previous_hash=fast_hash)
         fast_job_latency_ms = (time.perf_counter() - header_received_at) * 1000
         assert fast_job[8] is True and not fast_job[4], fast_job
         assert public("/api/stats")["job"]["fast"]
+        fake_peer.send_remainder(header_remainder)
         fast_events = [e for e in public("/api/p2p/activity")["events"] if e["hash"] == fast_hash]
         assert len(fast_events) == 1 and fast_events[0]["fast"] and not fast_events[0]["confirmed"]
         fake_peer.send("cmpctblock", fast_header + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb))
@@ -372,23 +374,32 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
 
         current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
         _, takeover_hash, cb, takeover_header = miner.solve(current, extra_seed=12)
-        compact = takeover_header + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb)
-        fake_peer.send("cmpctblock", compact)
-        until(lambda: public("/api/stats")["job"]["fast"], description="compact block fast publication")
+        short_ids = b"\xfd" + struct.pack("<H", 6000) + bytes(6000 * 6)
+        compact = takeover_header + bytes(8) + short_ids + b"\x01\x00" + witness_coinbase(cb)
+        compact_remainder = fake_peer.send_prefix("cmpctblock", compact, 80)
+        compact_header_received_at = time.perf_counter()
+        takeover_job = miner.wait_job(previous_hash=takeover_hash)
+        compact_header_job_latency_ms = (time.perf_counter() - compact_header_received_at) * 1000
+        assert takeover_job[8] is True and not takeover_job[4], takeover_job
+        fake_peer.send_remainder(compact_remainder)
         submitted = rpc("submitblock", (takeover_header + b"\x01" + witness_coinbase(cb)).hex())
         assert submitted is None, submitted
         until(lambda: any(e["hash"] == takeover_hash and e["confirmed"] for e in public("/api/p2p/activity")["events"]), description="authoritative GBT takeover")
         until(lambda: not public("/api/stats")["job"]["fast"], description="GBT full job")
-        checked("p2p_compact_block_and_authoritative_gbt_takeover", {"hash": takeover_hash})
+        checked("p2p_compact_header_publishes_before_body_drain_and_gbt_takes_over", {"hash": takeover_hash, "header_to_job_ms": round(compact_header_job_latency_ms, 3)})
 
         tip = check_fast_job_submission(pool, core, fake_peer, checked)
         current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
-        _, malformed_hash, cb, malformed_header = miner.solve(current, extra_seed=13)
-        fake_peer.send("cmpctblock", malformed_header + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb)[:-2])
-        until(lambda: any(p["peer"] == fake_peer.endpoint and p["state"] == "failed" for p in manage("peers")), description="malformed compact block disconnect")
-        assert malformed_hash not in [e["hash"] for e in public("/api/p2p/activity")["events"]]
+        _, _, cb, malformed_header = miner.solve(current, extra_seed=13)
+        malformed_header = bytearray(malformed_header)
+        malformed_header[4] ^= 1
+        fake_peer.send("cmpctblock", bytes(malformed_header) + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb)[:-2])
+        fake_peer.send("ping", b"12345678")
+        assert fake_peer.pong_received.wait(5), "P2P reader did not continue after discarding compact-block body"
+        assert not public("/api/stats")["job"]["fast"]
+        assert any(p["peer"] == fake_peer.endpoint and p["state"] == "ready" for p in manage("peers"))
         manage("peers?peer=" + fake_peer.endpoint, "DELETE")
-        checked("malformed_compact_block_rejected_before_fast_job")
+        checked("invalid_parent_header_is_rejected_and_compact_body_is_discarded")
 
 
 def check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked):

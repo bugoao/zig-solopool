@@ -158,6 +158,7 @@ pub const Server = struct {
         s.mutex.lock();
         defer s.mutex.unlock();
         if (!s.listening.load(.acquire)) return error.ServerStopping;
+        try rt.tcpNoDelay(stream);
         try net.nonblocking(stream);
         const nonce = try s.nextExtranonceLocked();
         var random: [8]u8 = undefined;
