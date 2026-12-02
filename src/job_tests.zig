@@ -17,6 +17,38 @@ pub fn template() !std.json.Parsed(std.json.Value) {
     return rt.parse(rt.alloc, text);
 }
 
+test "notification work generation matches the coinbase used for share validation" {
+    const c = setup();
+    var parsed = try template();
+    defer parsed.deinit();
+    const j = try Job.fromGbt(&c, parsed.value, 1, null, "test");
+    defer j.release();
+    const fingerprint = j.fingerprint;
+    try j.bindId(0x12345);
+    try std.testing.expectEqualSlices(u8, &fingerprint, &j.fingerprint);
+    for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |generation| {
+        var output = rt.List(u8).init(rt.alloc);
+        defer output.deinit();
+        try j.writeNotify(&output, 0xabcdef, generation, true);
+        var message = try rt.parse(rt.alloc, output.items);
+        defer message.deinit();
+        const fields = rt.get(message.value, "params").array.items;
+        try std.testing.expectEqualStrings("abcdef", fields[0].string);
+        const prefix = try btc.decode(rt.alloc, fields[2].string);
+        defer rt.alloc.free(prefix);
+        const suffix = try btc.decode(rt.alloc, fields[3].string);
+        defer rt.alloc.free(suffix);
+        const ex1: [4]u8 = @splat(1);
+        const ex2: [8]u8 = @splat(2);
+        var buffer: [512]u8 = undefined;
+        const cb = j.coinbaseWork(&ex1, &ex2, generation, &buffer);
+        const advertised = try std.mem.concat(rt.alloc, u8, &.{ prefix, &ex1, &ex2, suffix });
+        defer rt.alloc.free(advertised);
+        try std.testing.expectEqualSlices(u8, advertised, cb);
+        try std.testing.expectEqual(generation, std.mem.readInt(u64, cb[j.work_offset..][0..8], .little));
+    }
+}
+
 test "GBT signed versions, required bits and local witness commitment validation" {
     const c = setup();
     var parsed = try template();

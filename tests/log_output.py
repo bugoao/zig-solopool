@@ -30,6 +30,7 @@ def run(args):
         path = pool.directory / "pool.log"
         until(lambda: "miner disconnected" in path.read_text(encoding="utf-8"), description="logged miner disconnect")
         logs = path.read_text(encoding="utf-8")
+        assert all(" reason=" in line for line in logs.splitlines() if "miner disconnected" in line)
         assert private_name not in logs and core.password not in logs
         pattern = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\s+(DEBUG|INFO|WARN|ERROR)\s+")
         assert logs.splitlines() and all(pattern.match(line) for line in logs.splitlines())

@@ -5,7 +5,7 @@ const Config = @import("config.zig").Config;
 const Rpc = @import("rpc.zig").Rpc;
 pub const Job = @import("job.zig").Job;
 const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64) };
-const PublishMode = enum { template, recovery, fast, reissue };
+const PublishMode = enum { template, recovery, fast };
 pub const FastHeaderResult = struct { hash: btc.Hash, published: bool };
 const ZmqRefresh = struct { hash: ?btc.Hash, topics: u8 };
 const LongpollRequest = struct { id: []const u8, failure_epoch: u64, gbt_generation: u64 };
@@ -44,7 +44,6 @@ pub const Engine = struct {
     notify_context: ?*anyopaque = null,
     notify: ?*const fn (*anyopaque, *Job, bool) void = null,
     refresh_requested: std.atomic.Value(bool) = .init(false),
-    assignment_refresh_requested: std.atomic.Value(bool) = .init(false),
     zmq_requested: ?ZmqRefresh = null,
     zmq_notifications: std.atomic.Value(u64) = .init(0),
     activity: @import("activity.zig").Feed = .{},
@@ -196,6 +195,12 @@ pub const Engine = struct {
             e.mutex.unlock();
             return err;
         };
+        j.bindId(e.nextId()) catch |err| {
+            e.mutex.unlock();
+            return err;
+        };
+        j.publication = e.epoch + 1;
+        j.template_clean = clean;
         const expires = rt.mono() + @as(i64, e.config.runtime.retired_job_max_age_secs) * 1000;
         for (e.entries.items) |*entry| {
             entry.expires = @min(entry.expires, expires);
@@ -226,7 +231,7 @@ pub const Engine = struct {
             .peer = if (j.peer.len > 0) j.peer else @as(?[]const u8, null),
             .hash = if (j.fast) rt.fmt("{x}", .{&displayed}) else null,
         };
-        if (mode == .reissue) rt.debugLog("job reassigned", fields) else if (new_block) rt.log("new block", fields) else rt.log("template update", fields);
+        if (new_block) rt.log("new block", fields) else rt.log("template update", fields);
         return true;
     }
     fn recordGbtLocked(e: *Engine, j: *const Job, id: []const u8, applied: bool) void {
@@ -391,7 +396,6 @@ pub const Engine = struct {
             e.zmq_requested = null;
             e.mutex.unlock();
             const requested = e.refresh_requested.swap(false, .acq_rel);
-            const assignments = e.assignment_refresh_requested.swap(false, .acq_rel);
             if (fast_expired) e.fallback() catch |err| e.failed("fast_timeout", err);
             const retry_due = if (retry_at) |due| rt.mono() >= due else false;
             const independent_refresh = requested or fast_expired or retry_due;
@@ -410,7 +414,6 @@ pub const Engine = struct {
                     retry_delay = 250;
                 }
             }
-            if (assignments) e.reissueAssignments() catch |err| rt.warn("assignment reissue failed", .{ .reason = @errorName(err) });
             rt.sleep(50);
         }
     }
@@ -436,20 +439,6 @@ pub const Engine = struct {
         defer replacement.release();
         replacement.source = "fast_timeout";
         _ = try e.publish(replacement, .template, null);
-    }
-    fn reissueAssignments(e: *Engine) !void {
-        e.refresh_mutex.lock();
-        defer e.refresh_mutex.unlock();
-        const old = e.acquire() orelse return;
-        defer old.release();
-        const replacement = try old.reissue(e.nextId());
-        defer replacement.release();
-        replacement.source = "vardiff";
-        replacement.fast = old.fast;
-        replacement.peer = old.peer;
-        replacement.submit_old = true;
-        if (old.fast) replacement.created_ms = old.created_ms;
-        _ = try e.publish(replacement, .reissue, null);
     }
     fn longpollLoop(e: *Engine) void {
         while (!rt.stopping.load(.acquire)) {
@@ -572,6 +561,26 @@ const TestNotification = struct {
     }
 };
 
+test "published IDs follow publication order when candidates finish out of order" {
+    const fixtures = @import("job_tests.zig");
+    const c = fixtures.setup();
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    const first = try e.buildJob(parsed.value, "longpoll");
+    defer first.release();
+    try parsed.value.object.put(parsed.arena.allocator(), "curtime", .{ .integer = rt.int(rt.get(parsed.value, "curtime"), 0) + 1 });
+    const second = try e.buildJob(parsed.value, "event");
+    defer second.release();
+    try e.applyJob(second, "second", e.failure_epoch);
+    const published = e.snapshot().jobId;
+    try e.applyJob(first, "first", e.failure_epoch);
+    try std.testing.expect(e.snapshot().jobId > published);
+}
+
 test "unchanged GBT republishes clean work after RPC grace expires" {
     const fixtures = @import("job_tests.zig");
     var c = fixtures.setup();
@@ -687,33 +696,16 @@ test "late RPC successes cannot restore readiness or reset an expired failure gr
     try std.testing.expectEqualStrings("late", e.longpoll_id);
 }
 
-test "assignment reissues preserve targets payload ownership and fast deadline without RPC" {
+test "reissues share payload ownership without modifying published work" {
     const fixtures = @import("job_tests.zig");
     const c = fixtures.setup();
-    var rpc = Rpc.init(&c);
-    defer rpc.deinit();
-    var e = Engine.init(&c, &rpc);
-    defer e.deinit();
-    var notification: TestNotification = .{};
-    e.notify_context = &notification;
-    e.notify = TestNotification.capture;
     var parsed = try fixtures.template();
     defer parsed.deinit();
-    try e.applyResponse(parsed.value, "test", e.failure_epoch);
-    const original = e.current.?.retain();
+    const original = try Job.fromGbt(&c, parsed.value, 1, null, "test");
     defer original.release();
-    const refreshed = e.last_refresh;
-    for (0..32) |_| {
-        try e.reissueAssignments();
-        try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = false }, notification);
-        try std.testing.expect(e.current.?.parent == original);
-        try std.testing.expect(e.current.?.txs == original.txs);
-    }
-    try std.testing.expectEqual(refreshed, e.last_refresh);
-    e.current.?.fast = true;
-    e.current.?.created_ms = rt.mono() - 400;
-    const deadline_start = e.current.?.created_ms;
-    try e.reissueAssignments();
-    try std.testing.expect(e.current.?.fast);
-    try std.testing.expectEqual(deadline_start, e.current.?.created_ms);
+    const copy = try original.reissue(2);
+    defer copy.release();
+    try std.testing.expect(copy.parent == original);
+    try std.testing.expect(copy.txs == original.txs);
+    try std.testing.expectEqual(@as(u64, 1), original.id);
 }

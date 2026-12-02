@@ -55,6 +55,7 @@ $pool = (Resolve-Path zig-out/release-fast/bin/zig-solopool.exe).Path
 $core = 'C:\Program Files\Bitcoin\daemon\bitcoind.exe'
 python tests/proxy_auth.py --pool $pool --bitcoind $core
 python tests/rpc_readiness.py --pool $pool --bitcoind $core
+python tests/stratum_recovery.py --pool $pool --bitcoind $core
 python tests/regtest.py --pool $pool --bitcoind $core
 python tests/p2p_management.py --pool $pool --bitcoind $core
 python tests/p2p_matrix.py --pool $pool --bitcoind $core
@@ -80,6 +81,7 @@ python3 tests/rpc_readiness.py --pool "$pool" --bitcoind "$core"
 | `log_output.py` | 实际进程日志级别、单行转义、隐私字段、P2P 持续离线单次告警及恢复摘要 |
 | `state_compat.py` | 旧版统计及待提交文件中的 worker 标签仍可读取，候选真实接收且不重复计数，公开接口不回退泄露用户名 |
 | `rpc_readiness.py` | 分别扣留 Longpoll / 普通 GBT 成功响应，验证旧响应不能覆盖故障、延长宽限期或恢复作业；新请求能够恢复 |
+| `stratum_recovery.py` | 难度调整仅影响当前连接、连续缓存轮换、旧任务与重复 share 拒绝、轮换后真实出块及小队列背压 |
 | `stratum_io.py` | 默认 512 个真实矿机连接、唯一 en1、分片/粘包、首尾矿机提交、线程数不随连接数线性增加及资源回收；记录进程 RSS 样本 |
 | `regtest.py` | Stratum、BIP310、VarDiff、SegWit、固定收款、真实区块接收、P2P/ZMQ、重组、RPC 中断及重启恢复 |
 | `p2p_matrix.py` | IPv4/IPv6、畸形帧、握手故障、addr/addrv2、发现、晋升、黑名单及持久化边界 |

@@ -128,6 +128,9 @@ pub const Job = struct {
     target: u256,
     value: u64,
     cb1: []const u8,
+    work_offset: usize,
+    publication: u64 = 0,
+    template_clean: bool = false,
     cb2: []const u8,
     notify_clean: []const u8,
     notify_continue: []const u8,
@@ -213,8 +216,8 @@ pub const Job = struct {
         var script_buffer: [100]u8 = undefined;
         const h_len = btc.heightScript(&script_buffer, height);
         var message = c.coinbase.message;
-        if (h_len + flags.len + message.len + en_len > 100) message = "";
-        if (h_len + flags.len + message.len + en_len > 100) return error.CoinbaseScriptTooLarge;
+        if (h_len + 9 + flags.len + message.len + en_len > 100) message = "";
+        if (h_len + 9 + flags.len + message.len + en_len > 100) return error.CoinbaseScriptTooLarge;
         const suffix = try a.alloc(u8, 4 + 1 + 8 + 1 + payout.len + (if (commit.len > 0) @as(usize, 8 + 1) + commit.len else 0) + 4);
         @memset(suffix, 0);
         std.mem.writeInt(u32, suffix[0..4], 0xffffffff, .little);
@@ -232,16 +235,17 @@ pub const Job = struct {
         const overhead = 80 * 4 + btc.putVar(&count_bytes, txs.transaction_count + 1) * 4;
         var prefix: []u8 = undefined;
         while (true) {
-            const script_len = h_len + flags.len + message.len + en_len;
-            prefix = try a.alloc(u8, 42 + h_len + flags.len + message.len);
+            const script_len = h_len + 9 + flags.len + message.len + en_len;
+            prefix = try a.alloc(u8, 42 + h_len + 9 + flags.len + message.len);
             @memset(prefix, 0);
             std.mem.writeInt(u32, prefix[0..4], 2, .little);
             prefix[4] = 1;
             std.mem.writeInt(u32, prefix[37..41], 0xffffffff, .little);
             prefix[41] = @intCast(script_len);
             @memcpy(prefix[42..][0..h_len], script_buffer[0..h_len]);
-            @memcpy(prefix[42 + h_len ..][0..flags.len], flags);
-            @memcpy(prefix[42 + h_len + flags.len ..], message);
+            prefix[42 + h_len] = 8;
+            @memcpy(prefix[42 + h_len + 9 ..][0..flags.len], flags);
+            @memcpy(prefix[42 + h_len + 9 + flags.len ..], message);
             if (prefix.len + suffix.len + en_len > 512) return error.CoinbaseTooLarge;
             if (overhead + (prefix.len + suffix.len + en_len) * 4 + (if (commit.len > 0) @as(usize, 36) else 0) + txs.weight <= weight_limit) break;
             if (message.len == 0) return error.BlockWeightExceeded;
@@ -282,8 +286,29 @@ pub const Job = struct {
         const source_copy = try a.dupe(u8, source);
         const peer_copy = try a.dupe(u8, peer);
         const network_target = try btc.target(bits);
-        j.* = .{ .arena = arena, .txs = txs, .id = id, .id_text = id_text, .height = height, .version = version, .required = required, .bits = bits, .time = time, .min_time = min_time, .prev = prev, .target = network_target, .value = value, .cb1 = prefix, .cb2 = suffix, .notify_clean = clean, .notify_continue = continuing, .created_ms = rt.mono(), .source = source_copy, .peer = peer_copy, .fingerprint = fingerprint, .witness = commit.len > 0 };
+        j.* = .{ .arena = arena, .txs = txs, .id = id, .id_text = id_text, .height = height, .version = version, .required = required, .bits = bits, .time = time, .min_time = min_time, .prev = prev, .target = network_target, .value = value, .cb1 = prefix, .work_offset = 42 + h_len + 1, .cb2 = suffix, .notify_clean = clean, .notify_continue = continuing, .created_ms = rt.mono(), .source = source_copy, .peer = peer_copy, .fingerprint = fingerprint, .witness = commit.len > 0 };
         return j;
+    }
+    /// Only before publication: no reader may hold this candidate yet.
+    pub fn bindId(j: *Job, id: u64) !void {
+        const a = j.arena.allocator();
+        const previous = try std.fmt.allocPrint(a, "\"params\":[\"{s}\"", .{j.id_text});
+        const next = try std.fmt.allocPrint(a, "\"params\":[\"{x}\"", .{id});
+        const clean = try std.mem.replaceOwned(u8, a, j.notify_clean, previous, next);
+        const continuing = try std.mem.replaceOwned(u8, a, j.notify_continue, previous, next);
+        const text = try std.fmt.allocPrint(a, "{x}", .{id});
+        j.id = id;
+        j.id_text = text;
+        j.notify_clean = clean;
+        j.notify_continue = continuing;
+    }
+    pub fn writeNotify(j: *const Job, out: *rt.List(u8), id: u64, generation: u64, clean: bool) !void {
+        const line = if (clean) j.notify_clean else j.notify_continue;
+        const head = "{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"";
+        const marker = head.len + j.id_text.len + 3 + 64 + 3 + j.work_offset * 2;
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, generation, .little);
+        try out.print("{s}{x}{s}{x}{s}", .{ line[0..head.len], id, line[head.len + j.id_text.len .. marker], &bytes, line[marker + 16 ..] });
     }
     pub fn reissue(old: *Job, id: u64) !*Job {
         const j = try rt.alloc.create(Job);
@@ -313,6 +338,9 @@ pub const Job = struct {
         return j;
     }
     pub fn coinbase(j: *const Job, ex1: []const u8, ex2: []const u8, buffer: []u8) []u8 {
+        return j.coinbaseWork(ex1, ex2, 0, buffer);
+    }
+    pub fn coinbaseWork(j: *const Job, ex1: []const u8, ex2: []const u8, generation: u64, buffer: []u8) []u8 {
         const len = j.cb1.len + ex1.len + ex2.len + j.cb2.len;
         const out = buffer[0..len];
         var p: usize = 0;
@@ -320,6 +348,7 @@ pub const Job = struct {
             @memcpy(out[p..][0..part.len], part);
             p += part.len;
         }
+        std.mem.writeInt(u64, out[j.work_offset..][0..8], generation, .little);
         return out;
     }
     pub fn block(j: *const Job, h: [80]u8, cb: []const u8) ![]u8 {

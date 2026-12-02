@@ -11,7 +11,7 @@
 | `network` | `mainnet` | `mainnet`、`testnet` 或 `regtest`；必须与 Core 一致 |
 | `log_level` | `info` | 支持 `debug`、`info`、`warn`、`error`；`debug` 包含传输调试信息 |
 | `coinbase.address` | 空，必须填写 | 当前网络的固定 Bitcoin 收款地址 |
-| `coinbase.message` | `ZigSolo` | Coinbase 标记，最多 80 字节 |
+| `coinbase.message` | `ZigSolo` | Coinbase 标记，最多 80 字节；空间或重量不足时省略，另为工作轮次预留 9 字节 |
 | `coinbase.segwit_commitment` | `true` | 构建 SegWit coinbase commitment。主网（`mainnet` 或 `bitcoin`）必须启用 |
 
 所有 worker 共享此固定收款地址。矿机用户名用于统计标签，不作为地址或账户解析；矿池不维护 worker 收益分账账户。
@@ -56,11 +56,11 @@ Longpoll 是持续等待的独立请求，不使用普通 RPC 超时作为空闲
 | `listen_addr`、`listen_port` | `127.0.0.1`、`3333` | 矿机监听地址与端口 |
 | `extranonce1_size`、`extranonce2_size` | `4`、`8` | 单位为字节，各为 1–8 |
 | `max_message_bytes` | `65536` | 单条请求的大小预算，接收缓冲按需增长 |
-| `send_queue_capacity` | `64` | 每连接发送队列容量 |
+| `send_queue_capacity` | `64` | 每连接响应队列容量；作业另有一个合并槽 |
 | `write_timeout_secs` | `5` | 矿机写入超时 |
-| `clean_broadcast_timeout_ms` | `1500` | 干净作业通知的排队时限 |
+| `clean_broadcast_timeout_ms` | `1500` | 干净作业通知的实际写入时限，与 `write_timeout_secs` 取较小值 |
 | `late_share_grace_ms` | `2000` | 历史作业 share 处理窗口 |
-| `idle_timeout_secs` | `60` | 空闲连接超时 |
+| `idle_timeout_secs` | `60` | 连接建立后未完成授权的超时，不作用于已授权矿机 |
 
 局域网接入时，将 `listen_addr` 设置为服务器的 LAN 地址或 `0.0.0.0`，并向矿机提供实际 endpoint。矿池不会在公开 API 中发布该接入信息。兼容字段 `stratum.public_url` 不用于公开 API 输出。
 
@@ -68,7 +68,15 @@ Longpoll 是持续等待的独立请求，不使用普通 RPC 超时作为空闲
 
 Stratum 由一个接入线程和一个共享非阻塞 I/O 线程处理连接，不按矿机数创建读写线程。Linux 使用 epoll，Windows 使用 AFD Poll。
 
-每个连接仍须分配唯一的 extranonce1；1 字节有 256 个可用值，2 字节有 65536 个，默认 4 字节有 4294967296 个。编号用尽时拒绝新增连接，已有连接不受影响；连接释放后编号可复用。实际接入数量还取决于主机内存、线程和文件描述符资源。慢连接超出队列或写入预算会被断开。
+每个连接仍须分配唯一的 extranonce1；1 字节有 256 个可用值，2 字节有 65536 个，默认 4 字节有 4294967296 个。编号用尽时拒绝新增连接，已有连接不受影响；连接释放后编号可复用。实际接入数量还取决于主机内存、线程和文件描述符资源。无法在预算内完成写入的连接会被断开。
+
+### 连接内任务与缓存轮换
+
+模板发布 ID 按发布顺序递增。`/api/stats` 中的 `job.jobId` 是模板 ID，矿机收到的提交 ID 还标识该连接的难度分配，二者可以不同。VarDiff 和 `mining.suggest_difficulty` 仅更新当前连接，不获取额外 GBT，也不淘汰其他连接的任务。旧 assignment 在有界保留窗口内继续按分配时的目标校验。
+
+`max_share_keys` 达到上限或连接内 assignment 预算耗尽时，该连接自动更新 coinbase 中的 8 字节工作轮次，并发送 `clean_jobs=true`。旧任务立即失效，迟到 share 返回 21；新任务继续接收，不断开连接，也不改变 extranonce1/extranonce2 大小。工作轮次占用 coinbase scriptSig 共 9 字节，计入长度与区块重量校验。正常区块切换仍使用 `late_share_grace_ms`，版本 mask 变化仍立即失效旧分配。
+
+尚未开始发送的作业合并为最新通知，并保留必要的 clean 标志。响应队列满时暂停读取，发送恢复后继续处理；已开始写入的通知使用实际写入超时。`miner disconnected` 的 INFO 日志包含关闭原因、队列长度和最近任务；DEBUG 下的 `share job not found` 每连接最多每 5 秒记录一次。
 
 ## 难度与 VarDiff
 

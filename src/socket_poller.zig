@@ -7,7 +7,7 @@ const is_linux = builtin.os.tag == .linux;
 const Handle = std.Io.net.Socket.Handle;
 
 pub const Event = struct { key: u64, readable: bool, writable: bool, failed: bool };
-const Entry = struct { key: u64, stream: rt.Stream, writable: bool };
+const Entry = struct { key: u64, stream: rt.Stream, readable: bool, writable: bool };
 const AfdHandle = extern struct { handle: windows.HANDLE, events: u32, status: windows.NTSTATUS };
 const AfdHeader = extern struct { timeout: i64, count: u32, exclusive: u32 };
 
@@ -55,7 +55,7 @@ pub const Poller = struct {
             if (linux.errno(fd) != .SUCCESS) return error.PollerCreateFailed;
             p.epoll_fd = @intCast(fd);
         }
-        try p.watch(0, reader, false);
+        try p.watch(0, reader, true, false);
         return p;
     }
     pub fn deinit(p: *Poller) void {
@@ -78,26 +78,27 @@ pub const Poller = struct {
             if (n == 0) return;
         }
     }
-    pub fn watch(p: *Poller, key: u64, stream: rt.Stream, writable: bool) !void {
+    pub fn watch(p: *Poller, key: u64, stream: rt.Stream, readable: bool, writable: bool) !void {
         const old = p.positions.get(key);
         if (old) |index| {
-            if (p.entries.items[index].writable == writable) return;
+            if (p.entries.items[index].writable == writable and p.entries.items[index].readable == readable) return;
         } else {
             try p.entries.ensureUnusedCapacity(1);
             try p.positions.ensureUnusedCapacity(1);
             try p.keys.ensureUnusedCapacity(1);
         }
         if (is_linux) {
-            var ev: linux.epoll_event = .{ .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | (if (writable) linux.EPOLL.OUT else @as(u32, 0)), .data = .{ .u64 = key } };
+            var ev: linux.epoll_event = .{ .events = (if (readable) linux.EPOLL.IN else @as(u32, 0)) | linux.EPOLL.RDHUP | (if (writable) linux.EPOLL.OUT else @as(u32, 0)), .data = .{ .u64 = key } };
             const rc = linux.epoll_ctl(p.epoll_fd, if (old != null) linux.EPOLL.CTL_MOD else linux.EPOLL.CTL_ADD, stream.socket.handle, &ev);
             if (linux.errno(rc) != .SUCCESS) return error.PollerWatchFailed;
         }
         if (old) |index| {
             p.entries.items[index].writable = writable;
+            p.entries.items[index].readable = readable;
         } else {
             p.positions.putAssumeCapacity(key, p.entries.items.len);
             p.keys.putAssumeCapacity(stream.socket.handle, key);
-            p.entries.appendAssumeCapacity(.{ .key = key, .stream = stream, .writable = writable });
+            p.entries.appendAssumeCapacity(.{ .key = key, .stream = stream, .readable = readable, .writable = writable });
         }
     }
     pub fn remove(p: *Poller, key: u64) void {
@@ -126,7 +127,7 @@ pub const Poller = struct {
             const header: *AfdHeader = @ptrCast(@alignCast(bytes.ptr));
             header.* = .{ .timeout = -@as(i64, @max(ms, 1)) * 10000, .count = @intCast(p.entries.items.len), .exclusive = 0 };
             const handles: [*]AfdHandle = @ptrCast(@alignCast(bytes.ptr + @sizeOf(AfdHeader)));
-            for (p.entries.items, 0..) |entry, i| handles[i] = .{ .handle = entry.stream.socket.handle, .events = 0x39 | (if (entry.writable) @as(u32, 4) else 0), .status = .SUCCESS };
+            for (p.entries.items, 0..) |entry, i| handles[i] = .{ .handle = entry.stream.socket.handle, .events = 0x38 | (if (entry.readable) @as(u32, 1) else 0) | (if (entry.writable) @as(u32, 4) else 0), .status = .SUCCESS };
             const result = (try rt.io.operate(.{ .device_io_control = .{ .file = .{ .handle = p.wake_read.socket.handle, .flags = .{ .nonblocking = true } }, .code = windows.IOCTL.AFD.POLL, .in = bytes, .out = bytes } })).device_io_control;
             if (result.u.Status == .TIMEOUT or result.u.Status == .IO_TIMEOUT) return p.events.items;
             if (result.u.Status != .SUCCESS) return error.PollerWaitFailed;
@@ -226,7 +227,7 @@ test "nonblocking sockets report backpressure and poller interests can be change
     defer rt.close(receiver);
     try nonblocking(sender);
     try nonblocking(receiver);
-    try p.watch(7, receiver, false);
+    try p.watch(7, receiver, true, false);
     var buffer: [65536]u8 = @splat(42);
     try std.testing.expectError(error.WouldBlock, read(receiver, &buffer));
     try std.testing.expectEqual(@as(usize, 5), try write(sender, "hello"));
@@ -235,7 +236,13 @@ test "nonblocking sockets report backpressure and poller interests can be change
     try std.testing.expect(ready[0].key == 7 and ready[0].readable);
     try std.testing.expectEqual(@as(usize, 5), try read(receiver, &buffer));
     try std.testing.expectEqualStrings("hello", buffer[0..5]);
-    try p.watch(7, receiver, true);
+    try p.watch(7, receiver, false, false);
+    _ = try write(sender, "paused");
+    try std.testing.expectEqual(@as(usize, 0), (try p.wait(2)).len);
+    try p.watch(7, receiver, true, false);
+    try std.testing.expect((try p.wait(200))[0].readable);
+    try std.testing.expectEqual(@as(usize, 6), try read(receiver, &buffer));
+    try p.watch(7, receiver, true, true);
     const writable = try p.wait(200);
     try std.testing.expect(writable.len > 0 and writable[0].writable);
     p.remove(7);

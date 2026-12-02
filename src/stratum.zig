@@ -11,12 +11,12 @@ const VarDiff = @import("vardiff.zig").State;
 const rolling = @import("version_rolling.zig");
 const net = @import("socket_poller.zig");
 
-const Assignment = struct { job: *Job, diff: f64, target: u256, mask: u32, expires: i64 = std.math.maxInt(i64) };
-const JobFrame = struct { job: *Job, clean: bool, enqueued: i64 };
-const Frame = union(enum) { text: []u8, job: JobFrame };
+const Assignment = struct { id: u64, generation: u64, job: *Job, diff: f64, target: u256, mask: u32, expires: i64 = std.math.maxInt(i64) };
+const JobFrame = struct { job: *Job, clean: bool };
+const Frame = struct { bytes: []u8, authorize: bool = false };
 const Seen = struct { prev: btc.Hash };
-const SentJob = struct { id: u64, clean: bool, mask_changed: bool, difficulty_changed: bool, diff: f64 };
-const Output = struct { bytes: []u8, offset: usize = 0, deadline: i64, job: ?SentJob = null };
+const SentJob = struct { id: u64, publication: u64, clean: bool, mask_changed: bool, difficulty_changed: bool, diff: f64 };
+const Output = struct { bytes: []u8, offset: usize = 0, deadline: i64, authorize: bool = false, job: ?SentJob = null };
 
 pub const Server = struct {
     config: *const Config,
@@ -186,7 +186,7 @@ pub const Server = struct {
         c.closed.store(true, .release);
         const summary = s.stats.disconnect(c.id);
         rt.close(c.stream);
-        rt.log("miner disconnected", .{ .peer = c.stream.socket.address, .en1 = c.ex1_hex.text(), .ua = c.agent.text(), .authorized = c.authorized, .shares = summary.shares, .best_diff = rt.fmt("{e:.5}", .{summary.best_diff}), .connections = connections });
+        rt.log("miner disconnected", .{ .peer = c.stream.socket.address, .en1 = c.ex1_hex.text(), .ua = c.agent.text(), .authorized = c.authorized, .reason = c.close_reason, .queue_len = c.queue_len, .last_job = c.last_sent, .template = c.last_template, .shares = summary.shares, .best_diff = rt.fmt("{e:.5}", .{summary.best_diff}), .connections = connections });
         c.deinit();
         rt.alloc.destroy(c);
     }
@@ -226,8 +226,9 @@ pub const Server = struct {
             for (snapshot.items) |c| {
                 if (maintain and !c.closed.load(.acquire)) {
                     c.maintenance();
-                    if (!c.authorized and s.config.stratum.idle_timeout_secs != 0 and now - c.started > @as(i64, s.config.stratum.idle_timeout_secs) * 1000) c.stop();
+                    if (!c.authorized and s.config.stratum.idle_timeout_secs != 0 and now - c.started > @as(i64, s.config.stratum.idle_timeout_secs) * 1000) c.stop("AuthorizationTimeout");
                 }
+                if (!c.closed.load(.acquire)) c.flush() catch |err| c.fail(err);
                 if (!c.closed.load(.acquire) and c.runnable) c.consumeInput() catch |err| c.fail(err);
                 if (!c.closed.load(.acquire)) c.flush() catch |err| c.fail(err);
                 if (c.closed.load(.acquire)) {
@@ -236,9 +237,9 @@ pub const Server = struct {
                 }
                 runnable = runnable or c.runnable;
                 c.mutex.lock();
-                const writable = c.output != null or c.queue_len > 0;
+                const writable = c.output != null or c.queue_len > 0 or c.pending_job != null;
                 c.mutex.unlock();
-                try s.poller.?.watch(c.id, c.stream, writable);
+                try s.poller.?.watch(c.id, c.stream, c.canConsume(), writable);
             }
             const events = try s.poller.?.wait(if (runnable) 0 else 200);
             for (events) |event| {
@@ -251,9 +252,9 @@ pub const Server = struct {
                 s.mutex.unlock();
                 const c = found orelse continue;
                 if (c.closed.load(.acquire)) continue;
-                if (event.readable) c.receive() catch |err| c.fail(err);
+                if (event.readable and c.canConsume()) c.receive() catch |err| c.fail(err);
                 if (!c.closed.load(.acquire) and (event.writable or event.readable)) c.flush() catch |err| c.fail(err);
-                if (event.failed) c.stop();
+                if (event.failed) c.stop("SocketEventFailed");
             }
         }
     }
@@ -273,6 +274,13 @@ const Client = struct {
     queue: []Frame,
     queue_head: usize = 0,
     queue_len: usize = 0,
+    pending_job: ?JobFrame = null,
+    auth_response_sent: bool = false,
+    rotate_requested: bool = false,
+    generation: u64 = 0,
+    last_template: u64 = 0,
+    close_reason: []const u8 = "ServerStopping",
+    last_job_warning: ?i64 = null,
     assignments: rt.List(Assignment),
     seen: std.AutoHashMap(btc.Hash, Seen),
     subscribed: bool = false,
@@ -304,27 +312,28 @@ const Client = struct {
         c.seen.deinit();
         c.input.deinit();
         if (c.output) |output| rt.alloc.free(output.bytes);
+        if (c.pending_job) |frame| frame.job.release();
         for (0..c.queue_len) |i| releaseFrame(c.queue[(c.queue_head + i) % c.queue.len]);
         rt.alloc.free(c.queue);
     }
     fn releaseFrame(frame: Frame) void {
-        switch (frame) {
-            .text => |text| rt.alloc.free(text),
-            .job => |j| j.job.release(),
-        }
+        rt.alloc.free(frame.bytes);
     }
-    fn stop(c: *Client) void {
+    fn stop(c: *Client, reason: []const u8) void {
+        if (c.closed.load(.acquire)) return;
+        c.close_reason = reason;
         c.closed.store(true, .release);
     }
     fn stopSlow(c: *Client, reason: []const u8) void {
-        if (!c.closed.swap(true, .acq_rel)) {
+        if (!c.closed.load(.acquire)) {
+            c.stop(reason);
             c.server.stats.slowDisconnect();
             rt.warn("slow miner disconnected", .{ .peer = c.stream.socket.address, .reason = reason });
         }
     }
     fn fail(c: *Client, err: anyerror) void {
-        if (err == error.Timeout or err == error.CleanBroadcastTimeout) c.stopSlow(@errorName(err)) else {
-            c.stop();
+        if (err == error.Timeout or err == error.JobWriteTimeout or err == error.CleanBroadcastTimeout) c.stopSlow(@errorName(err)) else {
+            c.stop(@errorName(err));
             rt.debugLog("miner connection closed", .{ .peer = c.stream.socket.address, .reason = @errorName(err) });
         }
     }
@@ -345,8 +354,14 @@ const Client = struct {
     fn queueJob(c: *Client, j: *Job, clean: bool) void {
         c.mutex.lock();
         defer c.mutex.unlock();
-        if (!c.authorized or !c.subscribed or c.closed.load(.acquire)) return;
-        c.pushLocked(.{ .job = .{ .job = j.retain(), .clean = clean, .enqueued = rt.mono() } });
+        if (!c.authorized or !c.subscribed or c.closed.load(.acquire) or j.publication < c.last_template) return;
+        var must_clean = clean;
+        if (c.pending_job) |old| {
+            if (old.job.publication > j.publication) return;
+            must_clean = must_clean or old.clean;
+            old.job.release();
+        }
+        c.pending_job = .{ .job = j.retain(), .clean = must_clean };
     }
     fn send(c: *Client, value: anytype) !void {
         const json = try rt.json(rt.alloc, value);
@@ -354,7 +369,7 @@ const Client = struct {
         const line = try std.fmt.allocPrint(rt.alloc, "{s}\n", .{json});
         c.mutex.lock();
         defer c.mutex.unlock();
-        c.pushLocked(.{ .text = line });
+        c.pushLocked(.{ .bytes = line });
     }
     fn reply(c: *Client, id: std.json.Value, result: anytype) !void {
         try c.send(.{ .id = id, .result = result, .@"error" = @as(?bool, null) });
@@ -368,6 +383,7 @@ const Client = struct {
         const limit = @as(usize, c.server.config.stratum.max_message_bytes) + 1;
         // Limit work per readiness notification so a flooding miner cannot starve peers.
         for (0..4) |_| {
+            if (!c.canConsume()) return;
             if (c.input.items.len >= limit) return error.MessageTooLarge;
             const n = net.read(c.stream, buffer[0..@min(buffer.len, limit - c.input.items.len)]) catch |err| {
                 if (err == error.WouldBlock) return;
@@ -379,10 +395,26 @@ const Client = struct {
             if (c.runnable or c.closed.load(.acquire)) return;
         }
     }
+    fn canConsume(c: *Client) bool {
+        c.mutex.lock();
+        defer c.mutex.unlock();
+        if (c.queue_len == c.queue.len) return false;
+        if (c.rotate_requested) {
+            if (c.server.engine.acquire()) |job| {
+                job.release();
+                return false;
+            }
+        }
+        return true;
+    }
+    fn refreshRunnable(c: *Client) void {
+        c.runnable = c.canConsume() and std.mem.indexOfScalar(u8, c.input.items, '\n') != null;
+    }
     fn consumeInput(c: *Client) !void {
         var offset: usize = 0;
         var count: usize = 0;
         while (std.mem.indexOfScalar(u8, c.input.items[offset..], '\n')) |index| {
+            if (!c.canConsume()) break;
             if (index > c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
             const line = std.mem.trim(u8, c.input.items[offset..][0..index], "\r ");
             if (line.len > 0) try c.request(line);
@@ -394,8 +426,8 @@ const Client = struct {
             std.mem.copyForwards(u8, c.input.items[0 .. c.input.items.len - offset], c.input.items[offset..]);
             c.input.items.len -= offset;
         }
-        c.runnable = std.mem.indexOfScalar(u8, c.input.items, '\n') != null;
-        if (!c.runnable and c.input.items.len >= c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
+        c.refreshRunnable();
+        if (std.mem.indexOfScalar(u8, c.input.items, '\n') == null and c.input.items.len >= c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
     }
     fn maintenance(c: *Client) void {
         c.mutex.lock();
@@ -403,10 +435,10 @@ const Client = struct {
         c.pruneLocked();
         if (c.authorized) if (c.vardiff.evaluate(c.server.config.difficulty, c.diff, rt.mono())) |next| {
             c.pending_diff = next;
-            c.server.engine.assignment_refresh_requested.store(true, .release);
         };
     }
     fn pruneLocked(c: *Client) void {
+        const had_assignments = c.assignments.items.len > 0;
         var i: usize = 0;
         while (i < c.assignments.items.len) {
             const a = c.assignments.items[i];
@@ -415,6 +447,8 @@ const Client = struct {
                 old.job.release();
             } else i += 1;
         }
+        // Resuming after all assignments expired must not reuse cleared hash history.
+        if (had_assignments and c.assignments.items.len == 0) c.rotate_requested = true;
         var keys = rt.List(btc.Hash).init(rt.alloc);
         defer keys.deinit();
         var it = c.seen.iterator();
@@ -431,31 +465,41 @@ const Client = struct {
         for (keys.items) |key| _ = c.seen.remove(key);
     }
     fn flush(c: *Client) !void {
+        defer c.refreshRunnable();
+        // Local difficulty and history changes never publish a global template.
+        if (c.authorized and (c.pending_diff != null or c.rotate_requested)) {
+            if (c.server.engine.acquire()) |j| {
+                defer j.release();
+                c.queueJob(j, false);
+            }
+        }
         var bytes_sent: usize = 0;
         var frames: usize = 0;
         while (bytes_sent < 65536 and frames < 32 and !c.closed.load(.acquire)) {
             if (c.output == null) {
                 c.mutex.lock();
-                if (c.queue_len == 0) {
+                const urgent_job = if (c.pending_job) |j| j.clean or (j.job.template_clean and j.job.publication > c.last_template) or c.rotate_requested else false;
+                if (c.auth_response_sent and c.pending_job != null and (c.queue_len == 0 or urgent_job)) {
+                    const frame = c.pending_job.?;
+                    c.pending_job = null;
+                    c.mutex.unlock();
+                    defer frame.job.release();
+                    c.output = try c.prepareJob(frame);
+                } else if (c.queue_len > 0) {
+                    const frame = c.queue[c.queue_head];
+                    c.queue_head = (c.queue_head + 1) % c.queue.len;
+                    c.queue_len -= 1;
+                    c.mutex.unlock();
+                    c.output = .{ .bytes = frame.bytes, .authorize = frame.authorize, .deadline = rt.mono() + @as(i64, c.server.config.stratum.write_timeout_secs) * 1000 };
+                } else {
                     c.mutex.unlock();
                     return;
-                }
-                const frame = c.queue[c.queue_head];
-                c.queue_head = (c.queue_head + 1) % c.queue.len;
-                c.queue_len -= 1;
-                c.mutex.unlock();
-                switch (frame) {
-                    .text => |text| c.output = .{ .bytes = text, .deadline = rt.mono() + @as(i64, c.server.config.stratum.write_timeout_secs) * 1000 },
-                    .job => |job| {
-                        defer releaseFrame(frame);
-                        c.output = try c.prepareJob(job);
-                    },
                 }
                 frames += 1;
                 if (c.output == null) continue;
             }
             const output = &c.output.?;
-            if (rt.mono() >= output.deadline) return if (output.job != null) error.CleanBroadcastTimeout else error.Timeout;
+            if (rt.mono() >= output.deadline) return if (output.job) |j| (if (j.clean) error.CleanBroadcastTimeout else error.JobWriteTimeout) else error.Timeout;
             const remaining = output.bytes[output.offset..];
             const n = net.write(c.stream, remaining[0..@min(remaining.len, 65536 - bytes_sent)]) catch |err| {
                 if (err == error.WouldBlock) return;
@@ -468,6 +512,7 @@ const Client = struct {
                 const sent = output.*;
                 c.output = null;
                 rt.alloc.free(sent.bytes);
+                if (sent.authorize) c.auth_response_sent = true;
                 if (sent.job) |job| c.finishJob(job);
             }
         }
@@ -475,44 +520,67 @@ const Client = struct {
     fn prepareJob(c: *Client, frame: JobFrame) !?Output {
         const j = frame.job;
         if (!c.server.engine.live(j.id)) return null;
-        const sent: SentJob = blk: {
-            c.mutex.lock();
-            defer c.mutex.unlock();
-            if (c.last_sent >= j.id or !c.authorized) return null;
-            c.pruneLocked();
-            const max_assignments = @as(usize, c.server.config.runtime.keep_old_jobs) + c.server.config.runtime.max_retired_jobs + 2;
-            if (c.assignments.items.len >= max_assignments) return error.AssignmentCapacity;
-            const diff = c.pending_diff orelse c.diff;
-            const mask = if (c.rolling) rolling.effective(c.negotiated_mask, j.required) else 0;
-            const mask_changed = c.rolling and mask != c.advertised_mask;
-            const changed = diff != c.diff;
-            const target = try btc.shareTarget(diff);
-            c.assignments.append(.{ .job = j.retain(), .diff = diff, .target = target, .mask = mask }) catch |err| {
-                j.release();
-                return err;
-            };
-            c.diff = diff;
+        c.mutex.lock();
+        defer c.mutex.unlock();
+        if (j.publication < c.last_template or !c.authorized) return null;
+        c.pruneLocked();
+        const diff = c.pending_diff orelse c.diff;
+        const changed = diff != c.diff;
+        if (j.publication == c.last_template and !changed and !c.rotate_requested) {
             c.pending_diff = null;
-            c.advertised_mask = mask;
-            if (changed) c.vardiff.reset(rt.mono());
-            break :blk .{ .id = j.id, .clean = frame.clean or mask_changed or c.last_sent == 0, .mask_changed = mask_changed, .difficulty_changed = changed or c.last_sent == 0, .diff = diff };
-        };
+            return null;
+        }
+        const max_assignments = @as(usize, c.server.config.runtime.keep_old_jobs) + c.server.config.runtime.max_retired_jobs + 2;
+        const rotate = c.rotate_requested or c.assignments.items.len >= max_assignments;
+        const generation = if (rotate) try std.math.add(u64, c.generation, 1) else c.generation;
+        const mask = if (c.rolling) rolling.effective(c.negotiated_mask, j.required) else 0;
+        const mask_changed = c.rolling and mask != c.advertised_mask;
+        const id = if (j.publication > c.last_template and j.id > c.last_sent) j.id else c.server.engine.nextId();
+        const sent: SentJob = .{ .id = id, .publication = j.publication, .clean = frame.clean or (j.publication > c.last_template and j.template_clean) or mask_changed or rotate or c.last_sent == 0, .mask_changed = mask_changed, .difficulty_changed = changed or c.last_sent == 0, .diff = diff };
+        const target = try btc.shareTarget(diff);
         var output = rt.List(u8).init(rt.alloc);
         errdefer output.deinit();
         if (sent.difficulty_changed) try output.print("{{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[{d}]}}\n", .{sent.diff});
-        if (sent.mask_changed) try output.print("{{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"{x:0>8}\"]}}\n", .{c.advertised_mask});
-        try output.appendSlice(if (sent.clean) j.notify_clean else j.notify_continue);
+        if (sent.mask_changed) try output.print("{{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"{x:0>8}\"]}}\n", .{mask});
+        try j.writeNotify(&output, id, generation, sent.clean);
+        try c.assignments.ensureUnusedCapacity(1);
+        const bytes = try output.toOwnedSlice();
+        // Commit only after every allocation succeeds; old work cannot survive a cache reset.
+        if (rotate) {
+            for (c.assignments.items) |a| a.job.release();
+            c.assignments.clearRetainingCapacity();
+            c.seen.clearRetainingCapacity();
+        }
+        c.assignments.appendAssumeCapacity(.{ .id = id, .generation = generation, .job = j.retain(), .diff = diff, .target = target, .mask = mask });
+        c.generation = generation;
+        c.rotate_requested = false;
+        c.diff = diff;
+        c.pending_diff = null;
+        c.advertised_mask = mask;
+        if (changed) c.vardiff.reset(rt.mono());
         const timeout_ms = if (sent.clean) @min(@as(i64, c.server.config.stratum.write_timeout_secs) * 1000, c.server.config.stratum.clean_broadcast_timeout_ms) else @as(i64, c.server.config.stratum.write_timeout_secs) * 1000;
-        return .{ .bytes = try output.toOwnedSlice(), .deadline = frame.enqueued + timeout_ms, .job = sent };
+        return .{ .bytes = bytes, .deadline = rt.mono() + timeout_ms, .job = sent };
     }
     fn finishJob(c: *Client, sent: SentJob) void {
         c.mutex.lock();
         c.last_sent = sent.id;
-        if (sent.clean) for (c.assignments.items) |*a| {
-            if (a.job.id != sent.id) a.expires = if (sent.mask_changed) 0 else @min(a.expires, rt.mono() + c.server.config.stratum.late_share_grace_ms);
-        };
+        c.last_template = sent.publication;
+        for (c.assignments.items) |*a| {
+            if (a.id != sent.id) {
+                const grace = if (sent.clean) c.server.config.stratum.late_share_grace_ms else @as(i64, c.server.config.runtime.retired_job_max_age_secs) * 1000;
+                a.expires = if (sent.mask_changed) 0 else @min(a.expires, rt.mono() + grace);
+            }
+        }
         c.mutex.unlock();
         c.server.stats.setDiff(c.id, sent.diff);
+    }
+    fn rejectJob(c: *Client, id: std.json.Value, job: []const u8, reason: []const u8) !void {
+        const now = rt.mono();
+        if (c.last_job_warning == null or now - c.last_job_warning.? >= 5000) {
+            c.last_job_warning = now;
+            rt.debugLog("share job not found", .{ .en1 = c.ex1_hex.text(), .job_id = job[0..@min(job.len, 16)], .reason = reason, .last_job = c.last_sent, .template = c.last_template, .assignments = c.assignments.items.len });
+        }
+        return c.reject(id, 21, "Job not found");
     }
     fn request(c: *Client, line: []const u8) !void {
         // A normal submit is parsed entirely in stack storage.
@@ -581,7 +649,7 @@ const Client = struct {
                 c.mutex.unlock();
                 return err;
             };
-            c.pushLocked(.{ .text = line_out });
+            c.pushLocked(.{ .bytes = line_out, .authorize = true });
             c.authorized = true;
             c.vardiff.reset(rt.mono());
             c.mutex.unlock();
@@ -598,9 +666,7 @@ const Client = struct {
             if (!std.math.isFinite(value) or value <= 0) return c.reject(id, 20, "Invalid difficulty");
             c.mutex.lock();
             c.pending_diff = std.math.clamp(value, c.server.config.difficulty.min, c.server.config.difficulty.max);
-            const authorized = c.authorized;
             c.mutex.unlock();
-            if (authorized) c.server.engine.assignment_refresh_requested.store(true, .release);
             return c.reply(id, true);
         }
         if (std.mem.eql(u8, method, "mining.extranonce.subscribe") or std.mem.eql(u8, method, "mining.ping") or std.mem.eql(u8, method, "ping")) return c.reply(id, true);
@@ -647,8 +713,8 @@ const Client = struct {
         for (params) |p| if (p != .string) return c.reject(id, 20, "Submit fields must be strings");
         if (!std.mem.eql(u8, params[0].string, c.name.text())) return c.reject(id, 24, "Worker mismatch");
         const job_text = params[1].string;
-        if (job_text.len == 0 or job_text.len > 16) return c.reject(id, 21, "Job not found");
-        const key = std.fmt.parseInt(u64, job_text, 16) catch return c.reject(id, 21, "Job not found");
+        if (job_text.len == 0 or job_text.len > 16) return c.rejectJob(id, job_text, "InvalidJobId");
+        const key = std.fmt.parseInt(u64, job_text, 16) catch return c.rejectJob(id, job_text, "InvalidJobId");
         var en2: [8]u8 = undefined;
         const en2_len = c.server.config.stratum.extranonce2_size;
         btc.unhex(en2[0..en2_len], params[2].string) catch return c.reject(id, 20, "Invalid extranonce2");
@@ -658,19 +724,19 @@ const Client = struct {
         c.mutex.lock();
         c.pruneLocked();
         var found: ?Assignment = null;
-        for (c.assignments.items) |a| if (a.job.id == key) {
+        for (c.assignments.items) |a| if (a.id == key) {
             found = a;
             _ = a.job.retain();
             break;
         };
         c.mutex.unlock();
-        const a = found orelse return c.reject(id, 21, "Job not found");
+        const a = found orelse return c.rejectJob(id, job_text, "AssignmentNotFound");
         defer a.job.release();
         if (version_bits & ~a.mask != 0 or (params.len == 6 and !c.rolling)) return c.reject(id, 20, "Version bits outside mask");
         if (time < a.job.min_time or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return c.reject(id, 20, "Invalid block time");
         const started = std.Io.Timestamp.now(rt.io, .awake).nanoseconds;
         var cb_buffer: [512]u8 = undefined;
-        const cb = a.job.coinbase(c.ex1[0..c.server.config.stratum.extranonce1_size], en2[0..en2_len], &cb_buffer);
+        const cb = a.job.coinbaseWork(c.ex1[0..c.server.config.stratum.extranonce1_size], en2[0..en2_len], a.generation, &cb_buffer);
         const root = btc.merkle(cb, a.job.txs.branch);
         const h = btc.header(rolling.assemble(a.job.version, a.mask, version_bits), a.job.prev, root, time, a.job.bits, nonce);
         const hash = btc.hash(&h);
@@ -684,7 +750,8 @@ const Client = struct {
         }
         if (c.seen.count() >= c.server.config.runtime.max_share_keys and !is_block) {
             c.mutex.unlock();
-            return error.ShareHistoryFull;
+            c.rotate_requested = true;
+            return c.rejectJob(id, job_text, "WorkRotationPending");
         }
         c.seen.put(hash, .{ .prev = a.job.prev }) catch |err| {
             c.mutex.unlock();
@@ -708,6 +775,7 @@ const Client = struct {
         c.server.stats.share(c.id, a.diff, actual, hash, is_block, elapsed);
         c.mutex.lock();
         c.vardiff.share(a.diff);
+        if (c.seen.count() >= c.server.config.runtime.max_share_keys) c.rotate_requested = true;
         c.mutex.unlock();
         try c.reply(id, true);
     }
@@ -828,4 +896,172 @@ test "reactor input buffering enforces the existing per-message byte limit" {
     const oversized: [1024]u8 = @splat('x');
     try client.input.appendSlice(&oversized);
     try std.testing.expectError(error.MessageTooLarge, client.consumeInput());
+}
+
+test "batched requests pause at response capacity instead of disconnecting" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .send_queue_capacity = 4 } };
+    var stats = Metrics.init();
+    defer stats.deinit();
+    var server = Server.init(&config, undefined, &stats, undefined);
+    defer server.deinit();
+    server.poller = try net.Poller.init();
+    var client = try Client.init(&server, server.poller.?.wake_read, 1, 1);
+    defer client.deinit();
+    for (0..8) |_| try client.input.appendSlice("{\"id\":1,\"method\":\"mining.ping\",\"params\":[]}\n");
+    try client.consumeInput();
+    try std.testing.expect(!client.closed.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), client.queue_len);
+    try std.testing.expect(client.input.items.len > 0);
+}
+
+test "new template is delivered after a larger connection assignment ID" {
+    const fixtures = @import("job_tests.zig");
+    const config = fixtures.setup();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    const job = try Job.fromGbt(&config, parsed.value, 2, null, "test");
+    defer job.release();
+    job.publication = 2;
+    job.template_clean = true;
+    var engine = Engine.init(&config, undefined);
+    defer engine.deinit();
+    engine.current = job;
+    engine.online = true;
+    engine.counter.store(100, .monotonic);
+    try engine.entries.append(.{ .job = job.retain() });
+    var stats = Metrics.init();
+    defer stats.deinit();
+    var server = Server.init(&config, &engine, &stats, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    client.authorized = true;
+    client.last_template = 1;
+    client.last_sent = 100;
+    // The local refresh can acquire this template before its broadcast callback.
+    const output = (try client.prepareJob(.{ .job = job, .clean = false })).?;
+    defer rt.alloc.free(output.bytes);
+    try std.testing.expect(output.job.?.id > 100);
+    try std.testing.expectEqual(@as(u64, 2), output.job.?.publication);
+    try std.testing.expect(output.job.?.clean);
+    client.finishJob(output.job.?);
+    try std.testing.expectEqual(@as(u64, 2), client.last_template);
+}
+
+test "rotation allocation failure preserves the previous assignment and duplicate record" {
+    const fixtures = @import("job_tests.zig");
+    const config = fixtures.setup();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    const job = try Job.fromGbt(&config, parsed.value, 1, null, "test");
+    defer job.release();
+    job.publication = 1;
+    var engine = Engine.init(&config, undefined);
+    defer engine.deinit();
+    engine.current = job;
+    engine.online = true;
+    engine.counter.store(1, .monotonic);
+    try engine.entries.append(.{ .job = job.retain() });
+    var stats = Metrics.init();
+    defer stats.deinit();
+    var server = Server.init(&config, &engine, &stats, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    client.authorized = true;
+    const first = (try client.prepareJob(.{ .job = job, .clean = true })).?;
+    defer rt.alloc.free(first.bytes);
+    client.finishJob(first.job.?);
+    const hash: btc.Hash = @splat(1);
+    try client.seen.put(hash, .{ .prev = job.prev });
+    client.rotate_requested = true;
+    var failing = std.testing.FailingAllocator.init(rt.alloc, .{ .fail_index = 0 });
+    const allocator = rt.alloc;
+    rt.alloc = failing.allocator();
+    defer rt.alloc = allocator;
+    try std.testing.expectError(error.OutOfMemory, client.prepareJob(.{ .job = job, .clean = false }));
+    try std.testing.expectEqual(@as(u64, 0), client.generation);
+    try std.testing.expectEqual(@as(usize, 1), client.assignments.items.len);
+    try std.testing.expect(client.seen.contains(hash));
+    try std.testing.expect(client.rotate_requested);
+}
+
+test "coalesced pending jobs retain a clean boundary without growing the response queue" {
+    const fixtures = @import("job_tests.zig");
+    const config = fixtures.setup();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    const first = try Job.fromGbt(&config, parsed.value, 1, null, "test");
+    defer first.release();
+    const latest = try first.reissue(2);
+    defer latest.release();
+    first.publication = 1;
+    latest.publication = 2;
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    client.authorized = true;
+    client.subscribed = true;
+    client.queueJob(first, true);
+    client.queueJob(latest, false);
+    client.queueJob(first, false);
+    try std.testing.expect(client.pending_job.?.job == latest);
+    try std.testing.expect(client.pending_job.?.clean);
+    try std.testing.expectEqual(@as(usize, 0), client.queue_len);
+}
+
+test "expired ordinary job output reports job write timeout instead of clean timeout" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{};
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    client.output = .{ .bytes = try rt.alloc.dupe(u8, "pending"), .deadline = rt.mono() - 1, .job = .{ .id = 1, .publication = 1, .clean = false, .mask_changed = false, .difficulty_changed = false, .diff = 1 } };
+    try std.testing.expectError(error.JobWriteTimeout, client.flush());
+    client.output.?.job.?.clean = true;
+    try std.testing.expectError(error.CleanBroadcastTimeout, client.flush());
+    client.output.?.job = null;
+    try std.testing.expectError(error.Timeout, client.flush());
+}
+
+test "pending work rotation survives RPC outage without preventing error responses" {
+    const fixtures = @import("job_tests.zig");
+    const config = fixtures.setup();
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    const job = try Job.fromGbt(&config, parsed.value, 1, null, "test");
+    defer job.release();
+    job.publication = 1;
+    var engine = Engine.init(&config, undefined);
+    defer engine.deinit();
+    engine.current = job;
+    engine.online = true;
+    engine.counter.store(1, .monotonic);
+    try engine.entries.append(.{ .job = job.retain() });
+    var stats = Metrics.init();
+    defer stats.deinit();
+    var server = Server.init(&config, &engine, &stats, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    client.authorized = true;
+    const first = (try client.prepareJob(.{ .job = job, .clean = true })).?;
+    defer rt.alloc.free(first.bytes);
+    client.finishJob(first.job.?);
+    engine.online = false;
+    client.maintenance();
+    try std.testing.expect(client.rotate_requested);
+    try std.testing.expect(client.canConsume());
+    engine.online = true;
+    try std.testing.expect(!client.canConsume());
+    const resumed = (try client.prepareJob(.{ .job = job, .clean = true })).?;
+    defer rt.alloc.free(resumed.bytes);
+    try std.testing.expectEqual(@as(u64, 1), client.generation);
+    try std.testing.expect(!client.rotate_requested);
+    try std.testing.expect(resumed.job.?.clean);
 }
