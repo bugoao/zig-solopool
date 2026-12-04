@@ -288,6 +288,8 @@ const Client = struct {
     last_job_warning: ?i64 = null,
     assignments: rt.List(Assignment),
     seen: std.AutoHashMap(btc.Hash, Seen),
+    seen_prune_keys: rt.List(btc.Hash),
+    seen_prune_pending: bool = false,
     subscribed: bool = false,
     authorized: bool = false,
     diff: f64,
@@ -299,11 +301,13 @@ const Client = struct {
     last_sent: u64 = 0,
     started: i64,
     input: rt.List(u8),
+    input_start: usize = 0,
+    input_scan: usize = 0,
     output: ?Output = null,
     runnable: bool = false,
 
     fn init(server: *Server, stream: rt.Stream, id: u64, nonce: u64) !Client {
-        var c: Client = .{ .server = server, .stream = stream, .id = id, .nonce = nonce, .queue = try rt.alloc.alloc(Frame, server.config.stratum.send_queue_capacity), .input = rt.List(u8).init(rt.alloc), .assignments = rt.List(Assignment).init(rt.alloc), .seen = std.AutoHashMap(btc.Hash, Seen).init(rt.alloc), .diff = server.config.difficulty.default, .started = rt.mono() };
+        var c: Client = .{ .server = server, .stream = stream, .id = id, .nonce = nonce, .queue = try rt.alloc.alloc(Frame, server.config.stratum.send_queue_capacity), .input = rt.List(u8).init(rt.alloc), .assignments = rt.List(Assignment).init(rt.alloc), .seen = std.AutoHashMap(btc.Hash, Seen).init(rt.alloc), .seen_prune_keys = rt.List(btc.Hash).init(rt.alloc), .diff = server.config.difficulty.default, .started = rt.mono() };
         errdefer c.deinit();
         for (0..server.config.stratum.extranonce1_size) |i| c.ex1[i] = @truncate(nonce >> @as(u6, @intCast(i * 8)));
         const text = try btc.hex(rt.alloc, c.ex1[0..server.config.stratum.extranonce1_size]);
@@ -316,6 +320,7 @@ const Client = struct {
         for (c.assignments.items) |a| a.job.release();
         c.assignments.deinit();
         c.seen.deinit();
+        c.seen_prune_keys.deinit();
         c.input.deinit();
         if (c.output) |output| rt.alloc.free(output.bytes);
         if (c.pending_job) |frame| frame.job.release();
@@ -369,10 +374,15 @@ const Client = struct {
         }
         c.pending_job = .{ .job = j.retain(), .clean = must_clean };
     }
+    fn encodeJsonLine(value: anytype) error{OutOfMemory}![]u8 {
+        var output = std.Io.Writer.Allocating.init(rt.alloc);
+        defer output.deinit();
+        std.json.Stringify.value(value, .{}, &output.writer) catch return error.OutOfMemory;
+        output.writer.writeByte('\n') catch return error.OutOfMemory;
+        return output.toOwnedSlice();
+    }
     fn send(c: *Client, value: anytype) !void {
-        const json = try rt.json(rt.alloc, value);
-        defer rt.alloc.free(json);
-        const line = try std.fmt.allocPrint(rt.alloc, "{s}\n", .{json});
+        const line = try encodeJsonLine(value);
         c.mutex.lock();
         defer c.mutex.unlock();
         c.pushLocked(.{ .bytes = line });
@@ -385,18 +395,29 @@ const Client = struct {
         try c.send(.{ .id = id, .result = false, .@"error" = .{ code, message, @as(?bool, null) } });
     }
     fn receive(c: *Client) !void {
-        var buffer: [4096]u8 = undefined;
         const limit = @as(usize, c.server.config.stratum.max_message_bytes) + 1;
         // Limit work per readiness notification so a flooding miner cannot starve peers.
         for (0..4) |_| {
             if (!c.canConsume()) return;
-            if (c.input.items.len >= limit) return error.MessageTooLarge;
-            const n = net.read(c.stream, buffer[0..@min(buffer.len, limit - c.input.items.len)]) catch |err| {
+            const unread = c.input.items.len - c.input_start;
+            if (unread >= limit) return error.MessageTooLarge;
+            const read_size = @min(@as(usize, 4096), limit - unread);
+            if (c.input.capacity - c.input.items.len < read_size) {
+                if (c.input_start > 0) {
+                    std.mem.copyForwards(u8, c.input.items[0..unread], c.input.items[c.input_start..]);
+                    c.input_scan -= c.input_start;
+                    c.input_start = 0;
+                    c.input.items.len = unread;
+                }
+                try c.input.ensureUnusedCapacity(read_size);
+            }
+            const tail = c.input.allocatedSlice()[c.input.items.len..][0..read_size];
+            const n = net.read(c.stream, tail) catch |err| {
                 if (err == error.WouldBlock) return;
                 return err;
             };
             if (n == 0) return error.EndOfStream;
-            try c.input.appendSlice(buffer[0..n]);
+            c.input.items.len += n;
             try c.consumeInput();
             if (c.runnable or c.closed.load(.acquire)) return;
         }
@@ -413,27 +434,38 @@ const Client = struct {
         }
         return true;
     }
+    // input_scan caches an unconsumed newline, or the end of the scanned input.
+    fn nextNewline(c: *Client) ?usize {
+        if (std.mem.indexOfScalar(u8, c.input.items[c.input_scan..], '\n')) |offset| {
+            c.input_scan += offset;
+            return c.input_scan;
+        }
+        c.input_scan = c.input.items.len;
+        return null;
+    }
     fn refreshRunnable(c: *Client) void {
-        c.runnable = c.canConsume() and std.mem.indexOfScalar(u8, c.input.items, '\n') != null;
+        const has_line = c.nextNewline() != null;
+        c.runnable = c.canConsume() and has_line;
     }
     fn consumeInput(c: *Client) !void {
-        var offset: usize = 0;
         var count: usize = 0;
-        while (std.mem.indexOfScalar(u8, c.input.items[offset..], '\n')) |index| {
+        while (c.nextNewline()) |index| {
             if (!c.canConsume()) break;
-            if (index > c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
-            const line = std.mem.trim(u8, c.input.items[offset..][0..index], "\r ");
+            if (index - c.input_start > c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
+            const line = std.mem.trim(u8, c.input.items[c.input_start..index], "\r ");
             if (line.len > 0) try c.request(line);
-            offset += index + 1;
+            c.input_start = index + 1;
+            c.input_scan = c.input_start;
             count += 1;
             if (count == 32 or c.closed.load(.acquire)) break;
         }
-        if (offset > 0) {
-            std.mem.copyForwards(u8, c.input.items[0 .. c.input.items.len - offset], c.input.items[offset..]);
-            c.input.items.len -= offset;
+        if (c.input_start == c.input.items.len) {
+            c.input.clearRetainingCapacity();
+            c.input_start = 0;
+            c.input_scan = 0;
         }
         c.refreshRunnable();
-        if (std.mem.indexOfScalar(u8, c.input.items, '\n') == null and c.input.items.len >= c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
+        if (c.input_scan == c.input.items.len and c.input.items.len - c.input_start >= c.server.config.stratum.max_message_bytes) return error.MessageTooLarge;
     }
     fn maintenance(c: *Client) void {
         c.mutex.lock();
@@ -450,13 +482,22 @@ const Client = struct {
             const a = c.assignments.items[i];
             if (a.expires <= rt.mono() or !c.server.engine.live(a.job.id)) {
                 const old = c.assignments.orderedRemove(i);
+                const prev = old.job.prev;
+                var retained = false;
+                for (c.assignments.items) |remaining| {
+                    if (std.mem.eql(u8, &remaining.job.prev, &prev)) {
+                        retained = true;
+                        break;
+                    }
+                }
+                if (!retained) c.seen_prune_pending = true;
                 old.job.release();
             } else i += 1;
         }
         // Resuming after all assignments expired must not reuse cleared hash history.
         if (had_assignments and c.assignments.items.len == 0) c.rotate_requested = true;
-        var keys = rt.List(btc.Hash).init(rt.alloc);
-        defer keys.deinit();
+        if (!c.seen_prune_pending) return;
+        c.seen_prune_keys.clearRetainingCapacity();
         var it = c.seen.iterator();
         while (it.next()) |entry| {
             var alive = false;
@@ -466,9 +507,11 @@ const Client = struct {
                     break;
                 }
             }
-            if (!alive) keys.append(entry.key_ptr.*) catch {};
+            if (!alive) c.seen_prune_keys.append(entry.key_ptr.*) catch return;
         }
-        for (keys.items) |key| _ = c.seen.remove(key);
+        for (c.seen_prune_keys.items) |key| _ = c.seen.remove(key);
+        c.seen_prune_keys.clearRetainingCapacity();
+        c.seen_prune_pending = false;
     }
     fn flush(c: *Client) !void {
         defer c.refreshRunnable();
@@ -556,6 +599,8 @@ const Client = struct {
             for (c.assignments.items) |a| a.job.release();
             c.assignments.clearRetainingCapacity();
             c.seen.clearRetainingCapacity();
+            c.seen_prune_keys.clearRetainingCapacity();
+            c.seen_prune_pending = false;
         }
         c.assignments.appendAssumeCapacity(.{ .id = id, .generation = generation, .job = j.retain(), .diff = diff, .target = target, .mask = mask });
         c.generation = generation;
@@ -646,12 +691,7 @@ const Client = struct {
                 return err;
             };
             // Queue authorization before allowing a concurrent broadcaster to queue work.
-            const response = rt.json(rt.alloc, .{ .id = id, .result = true, .@"error" = @as(?bool, null) }) catch |err| {
-                c.mutex.unlock();
-                return err;
-            };
-            defer rt.alloc.free(response);
-            const line_out = std.fmt.allocPrint(rt.alloc, "{s}\n", .{response}) catch |err| {
+            const line_out = encodeJsonLine(.{ .id = id, .result = true, .@"error" = @as(?bool, null) }) catch |err| {
                 c.mutex.unlock();
                 return err;
             };
@@ -748,6 +788,7 @@ const Client = struct {
         const hash = btc.hash(&h);
         const is_block = btc.meets(hash, a.job.target);
         const accepted = btc.meets(hash, a.target);
+        // A consensus-valid block remains valid when the local share target is harder.
         if (!accepted and !is_block) return c.reject(id, 23, "Low difficulty share");
         c.mutex.lock();
         if (c.seen.contains(hash)) {
@@ -774,8 +815,6 @@ const Client = struct {
                 return err;
             };
         }
-        // A consensus-valid block remains valid when the local share target is harder.
-        if (!accepted and !is_block) return c.reject(id, 23, "Low difficulty share; block submitted");
         const actual = btc.difficulty(hash);
         const elapsed: u64 = @intCast(@max(0, std.Io.Timestamp.now(rt.io, .awake).nanoseconds - started));
         c.server.stats.share(c.id, a.diff, actual, hash, is_block, elapsed);
@@ -1101,4 +1140,172 @@ test "pending work rotation survives RPC outage without preventing error respons
     try std.testing.expectEqual(@as(u64, 1), client.generation);
     try std.testing.expect(!client.rotate_requested);
     try std.testing.expect(resumed.job.?.clean);
+}
+
+test "normal share reply succeeds with one allocation available" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{};
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    const allocator = rt.alloc;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    rt.alloc = failing.allocator();
+    defer rt.alloc = allocator;
+
+    try client.reply(.{ .integer = 1 }, true);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 1), client.queue_len);
+    try std.testing.expectEqualStrings("{\"id\":1,\"result\":true,\"error\":null}\n", client.queue[client.queue_head].bytes);
+}
+
+test "reply allocation failure returns OutOfMemory without queuing a partial response" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{};
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    const allocator = rt.alloc;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    rt.alloc = failing.allocator();
+    defer rt.alloc = allocator;
+    try std.testing.expectError(error.OutOfMemory, client.reply(.{ .integer = 1 }, true));
+    try std.testing.expectEqual(@as(usize, 0), client.queue_len);
+}
+
+test "direct receive preserves a fragmented tail across compaction WouldBlock and EOF" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(rt.io, .{ .reuse_address = true });
+    defer listener.deinit(rt.io);
+    const sender = try rt.connect("127.0.0.1", listener.socket.address.getPort(), 1000);
+    var sender_open = true;
+    defer if (sender_open) rt.close(sender);
+    const receiver = try listener.accept(rt.io);
+    defer rt.close(receiver);
+    try net.nonblocking(receiver);
+    var poller = try net.Poller.init();
+    defer poller.deinit();
+    try poller.watch(1, receiver, true, false);
+    const config: Config = .{ .stratum = .{ .max_message_bytes = 1024 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, receiver, 1, 1);
+    defer client.deinit();
+    try client.input.ensureTotalCapacityPrecise(1024);
+    try client.input.appendSlice("{\"id\":1,\"method\":\"mining.ping\",\"params\":[]}\n{\"id\":2,\"method\":\"mining.ping\",\"params\":[");
+    try client.input.appendNTimes(' ', 1024 - client.input.items.len);
+    try client.consumeInput();
+    try std.testing.expectEqual(@as(usize, 1), client.queue_len);
+    try rt.write(sender, "]}\n", 1000);
+    try std.testing.expect((try poller.wait(1000)).len > 0);
+    try client.receive();
+    try std.testing.expectEqual(@as(usize, 2), client.queue_len);
+    var response = try rt.parse(rt.alloc, client.queue[(client.queue_head + 1) % client.queue.len].bytes);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(i64, 2), rt.int(rt.get(response.value, "id"), -1));
+    try std.testing.expectEqual(@as(usize, 0), client.input.items.len);
+    try client.receive();
+    try std.testing.expectEqual(@as(usize, 0), client.input.items.len);
+    rt.close(sender);
+    sender_open = false;
+    try std.testing.expect((try poller.wait(1000)).len > 0);
+    try std.testing.expectError(error.EndOfStream, client.receive());
+    try std.testing.expectEqual(@as(usize, 0), client.input.items.len);
+}
+
+test "queued reply owns escaped request IDs after request storage is reused" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{};
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    var scratch: [4096]u8 = undefined;
+    {
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        var request = try rt.parse(fixed.allocator(), "{\"id\":\"quoted\\\"worker\\\\\\n\"}");
+        defer request.deinit();
+        try client.reply(rt.get(request.value, "id"), true);
+    }
+    @memset(&scratch, 0xa5);
+    const line = client.queue[client.queue_head].bytes;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
+    var response = try rt.parse(rt.alloc, line);
+    defer response.deinit();
+    try std.testing.expectEqualStrings("quoted\"worker\\\n", rt.str(rt.get(response.value, "id")));
+}
+
+test "response backpressure resumes at the next unconsumed request exactly once" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    const config: Config = .{ .stratum = .{ .send_queue_capacity = 4 } };
+    var server = Server.init(&config, undefined, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    for (1..7) |id| try client.input.print("{{\"id\":{d},\"method\":\"mining.ping\",\"params\":[]}}\n", .{id});
+    try client.consumeInput();
+    try std.testing.expectEqual(@as(usize, 4), client.queue_len);
+    Client.releaseFrame(client.queue[client.queue_head]);
+    client.queue_head = (client.queue_head + 1) % client.queue.len;
+    client.queue_len -= 1;
+    try client.consumeInput();
+    try std.testing.expectEqual(@as(usize, 4), client.queue_len);
+    const last = client.queue[(client.queue_head + client.queue_len - 1) % client.queue.len];
+    var response = try rt.parse(rt.alloc, last.bytes);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(i64, 5), rt.int(rt.get(response.value, "id"), -1));
+    try std.testing.expect(!client.closed.load(.acquire));
+}
+
+test "duplicate cleanup retains shared previous blocks and retries allocation failure" {
+    const fixtures = @import("job_tests.zig");
+    const config = fixtures.setup();
+    const allocator = rt.alloc;
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    rt.alloc = failing.allocator();
+    defer rt.alloc = allocator;
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    const first = try Job.fromGbt(&config, parsed.value, 1, null, "test");
+    defer first.release();
+    const second = try first.reissue(2);
+    defer second.release();
+    second.prev = @splat(2);
+    var engine = Engine.init(&config, undefined);
+    defer engine.deinit();
+    engine.current = second;
+    engine.online = true;
+    try engine.entries.append(.{ .job = first.retain() });
+    try engine.entries.append(.{ .job = second.retain() });
+    var server = Server.init(&config, &engine, undefined, undefined);
+    defer server.deinit();
+    var client = try Client.init(&server, undefined, 1, 1);
+    defer client.deinit();
+    try client.assignments.append(.{ .id = 1, .generation = 0, .job = first.retain(), .diff = 1, .target = std.math.maxInt(u256), .mask = 0, .expires = 0 });
+    try client.assignments.append(.{ .id = 2, .generation = 0, .job = first.retain(), .diff = 1, .target = std.math.maxInt(u256), .mask = 0 });
+    try client.assignments.append(.{ .id = 3, .generation = 0, .job = second.retain(), .diff = 1, .target = std.math.maxInt(u256), .mask = 0 });
+    const old_hash: btc.Hash = @splat(3);
+    const live_hash: btc.Hash = @splat(4);
+    try client.seen.put(old_hash, .{ .prev = first.prev });
+    try client.seen.put(live_hash, .{ .prev = second.prev });
+    client.pruneLocked();
+    try std.testing.expect(client.seen.contains(old_hash));
+
+    client.assignments.items[0].expires = 0;
+    failing.fail_index = failing.alloc_index;
+    client.pruneLocked();
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(client.seen.contains(old_hash));
+    failing.fail_index = std.math.maxInt(usize);
+    client.pruneLocked();
+    try std.testing.expect(!client.seen.contains(old_hash));
+    try std.testing.expect(client.seen.contains(live_hash));
 }

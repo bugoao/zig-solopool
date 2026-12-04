@@ -178,7 +178,7 @@ pub fn transactionPrefix(bytes: []const u8) !TxInfo {
     var txid: Hash = undefined;
     std.crypto.hash.sha2.Sha256.hash(&first, &txid, .{});
     const stripped = 4 + witness_start - vin_start + 4;
-    return .{ .txid = txid, .wtxid = hash(bytes[0..c.pos]), .weight = stripped * 3 + c.pos, .witness = has_witness, .size = c.pos };
+    return .{ .txid = txid, .wtxid = if (has_witness) hash(bytes[0..c.pos]) else txid, .weight = stripped * 3 + c.pos, .witness = has_witness, .size = c.pos };
 }
 pub fn branches(a: Allocator, txids: []const Hash) ![]Hash {
     if (txids.len == 0) return a.alloc(Hash, 0);
@@ -245,6 +245,60 @@ pub fn heightScript(out: []u8, height: u32) usize {
     }
     out[0] = @intCast(n - 1);
     return n;
+}
+
+const test_legacy_transaction_hex = "020000000101010101010101010101010101010101010101010101010101010101010101010000000000ffffffff010100000000000000015100000000";
+
+test "legacy transactions when decoded preserve their hashes size and weight" {
+    const a = std.testing.allocator;
+    const raw = try decode(a, test_legacy_transaction_hex);
+    defer a.free(raw);
+    const info = try transaction(raw);
+    const expected = hash(raw);
+    try std.testing.expectEqualSlices(u8, &expected, &info.txid);
+    try std.testing.expectEqualSlices(u8, &expected, &info.wtxid);
+    try std.testing.expectEqual(raw.len, info.size);
+    try std.testing.expectEqual(raw.len * 4, info.weight);
+    try std.testing.expect(!info.witness);
+}
+
+test "witness transactions when decoded hash their stripped and complete serializations" {
+    const a = std.testing.allocator;
+    const stripped = try decode(a, test_legacy_transaction_hex);
+    defer a.free(stripped);
+    const raw = try std.mem.concat(a, u8, &.{ stripped[0..4], "\x00\x01", stripped[4 .. stripped.len - 4], "\x01\x02\xaa\x55", stripped[stripped.len - 4 ..] });
+    defer a.free(raw);
+    const info = try transaction(raw);
+    const expected_txid = hash(stripped);
+    const expected_wtxid = hash(raw);
+    try std.testing.expectEqualSlices(u8, &expected_txid, &info.txid);
+    try std.testing.expectEqualSlices(u8, &expected_wtxid, &info.wtxid);
+    try std.testing.expect(!std.mem.eql(u8, &info.txid, &info.wtxid));
+    try std.testing.expectEqual(raw.len, info.size);
+    try std.testing.expectEqual(stripped.len * 3 + raw.len, info.weight);
+    try std.testing.expect(info.witness);
+}
+
+test "transaction prefixes when followed by another transaction exclude its bytes" {
+    const a = std.testing.allocator;
+    const stripped = try decode(a, test_legacy_transaction_hex);
+    defer a.free(stripped);
+    const witness = try std.mem.concat(a, u8, &.{ stripped[0..4], "\x00\x01", stripped[4 .. stripped.len - 4], "\x01\x02\xaa\x55", stripped[stripped.len - 4 ..] });
+    defer a.free(witness);
+    const expected_txid = hash(stripped);
+    for ([_][]const u8{ stripped, witness }) |first| {
+        const joined = try std.mem.concat(a, u8, &.{ first, stripped });
+        defer a.free(joined);
+        const info = try transactionPrefix(joined);
+        const expected_wtxid = hash(first);
+        try std.testing.expectEqualSlices(u8, &expected_txid, &info.txid);
+        try std.testing.expectEqualSlices(u8, &expected_wtxid, &info.wtxid);
+        try std.testing.expectEqual(first.len, info.size);
+        try std.testing.expectEqual(stripped.len * 3 + first.len, info.weight);
+        try std.testing.expectEqual(first.len != stripped.len, info.witness);
+        try std.testing.expectError(error.TrailingBytes, transaction(joined));
+        try std.testing.expectError(error.Truncated, transactionPrefix(joined[0 .. first.len - 1]));
+    }
 }
 
 test "genesis header and exact target" {

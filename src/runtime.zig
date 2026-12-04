@@ -151,9 +151,46 @@ fn logField(writer: *std.Io.Writer, key: []const u8, value: anytype) !void {
 fn logString(writer: *std.Io.Writer, value: []const u8) !void {
     var quote = value.len == 0;
     for (value) |ch| {
-        if (ch <= ' ' or ch == 127 or ch == '"' or ch == '\\' or ch == '=') quote = true;
+        if (ch <= ' ' or ch == 127 or ch == '"' or ch == '\\' or ch == '=') {
+            quote = true;
+            break;
+        }
     }
     if (quote) try std.json.Stringify.value(value, .{}, writer) else try writer.writeAll(value);
+}
+
+test "log strings when empty or unquoted preserve their wire representation" {
+    const cases = [_]struct { value: []const u8, expected: []const u8 }{
+        .{ .value = "", .expected = "\"\"" },
+        .{ .value = "Miner/1.0", .expected = "Miner/1.0" },
+        .{ .value = "127.0.0.1:3333", .expected = "127.0.0.1:3333" },
+        .{ .value = "矿工", .expected = "矿工" },
+    };
+    for (cases) |case| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        try logString(&output.writer, case.value);
+        try std.testing.expectEqualStrings(case.expected, output.written());
+    }
+}
+
+test "log strings when quote characters occur at either edge preserve JSON encoding" {
+    const a = std.testing.allocator;
+    for (0..128) |byte| {
+        const ch: u8 = @intCast(byte);
+        if (ch > ' ' and ch != 127 and ch != '"' and ch != '\\' and ch != '=') continue;
+        for ([_]bool{ true, false }) |leading| {
+            var text = [_]u8{ 't', 'e', 's', 't' };
+            text[if (leading) @as(usize, 0) else 3] = ch;
+            const value: []const u8 = &text;
+            const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+            defer a.free(expected);
+            var output = std.Io.Writer.Allocating.init(a);
+            defer output.deinit();
+            try logString(&output.writer, value);
+            try std.testing.expectEqualStrings(expected, output.written());
+        }
+    }
 }
 
 pub const Stream = std.Io.net.Stream;

@@ -39,6 +39,7 @@ pub const Point = struct { time: i64, hashrate: f64, workers: usize };
 pub const BestSharePoint = struct { time: i64, difficulty: f64 };
 // Public miner identity is UA + en1 only; usernames can contain payout addresses.
 pub const WorkerDto = struct { userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
+const WorkerSnapshot = struct { agent: Label, ex1: Label, active: bool, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64, hashrate: f64 };
 pub const ShareDto = struct { userAgent: []const u8, extranonce1: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
 pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
 const LegacyWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
@@ -200,37 +201,118 @@ pub const Metrics = struct {
     pub fn clientWorkers(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]WorkerDto {
         return m.filteredWorkers(a, false, name, session);
     }
-    fn filteredWorkers(m: *Metrics, a: std.mem.Allocator, active_only: bool, name: ?[]const u8, session: ?u64) ![]WorkerDto {
-        m.mutex.lock();
-        defer m.mutex.unlock();
-        var out = rt.List(WorkerDto).init(a);
-        errdefer out.deinit();
-        var it = m.workers_map.valueIterator();
-        while (it.next()) |w| {
-            if (active_only and !w.active) continue;
-            if (name) |value| if (!std.mem.eql(u8, w.name.text(), value)) continue;
-            if (session) |value| if (w.id != value) continue;
-            try out.append(.{ .userAgent = try a.dupe(u8, w.agent.text()), .extranonce1 = try a.dupe(u8, w.ex1.text()), .active = w.active, .startTime = w.start_ms, .lastSeen = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .bestDifficulty = w.best, .difficulty = w.diff, .hashRate = if (w.active) rate(&w.buckets, rt.now(), w.start_ms) else 0 });
-        }
-        return out.toOwnedSlice();
+    fn matchesWorker(w: *const Worker, active_only: bool, name: ?[]const u8, session: ?u64) bool {
+        return (!active_only or w.active) and (name == null or std.mem.eql(u8, w.name.text(), name.?)) and (session == null or w.id == session.?);
     }
-    pub fn shares(m: *Metrics, a: std.mem.Allocator) ![]ShareDto {
-        m.mutex.lock();
-        defer m.mutex.unlock();
-        const out = try a.alloc(ShareDto, m.share_count);
-        for (out, 0..) |*o, i| {
-            const s = &m.shares_ring[(m.share_next + 128 - 1 - i) % 128];
-            o.* = .{ .userAgent = try a.dupe(u8, s.identity.agent.text()), .extranonce1 = try a.dupe(u8, s.identity.ex1.text()), .hash = try btc.display(a, s.hash), .difficulty = s.difficulty, .assignedDifficulty = s.assigned, .timestampMs = s.time, .isBlock = s.block };
+    fn snapshotWorkers(m: *Metrics, active_only: bool, name: ?[]const u8, session: ?u64) !rt.List(WorkerSnapshot) {
+        var snapshot = rt.List(WorkerSnapshot).init(rt.alloc);
+        errdefer snapshot.deinit();
+        while (true) {
+            m.mutex.lock();
+            var count: usize = 0;
+            var it = m.workers_map.valueIterator();
+            while (it.next()) |w| {
+                if (matchesWorker(w, active_only, name, session)) count += 1;
+            }
+            if (snapshot.capacity < count) {
+                m.mutex.unlock();
+                try snapshot.ensureTotalCapacityPrecise(count);
+                continue;
+            }
+            const now = rt.now();
+            it = m.workers_map.valueIterator();
+            while (it.next()) |w| {
+                if (!matchesWorker(w, active_only, name, session)) continue;
+                snapshot.appendAssumeCapacity(.{ .agent = w.agent, .ex1 = w.ex1, .active = w.active, .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff, .hashrate = if (w.active) rate(&w.buckets, now, w.start_ms) else 0 });
+            }
+            m.mutex.unlock();
+            return snapshot;
+        }
+    }
+    fn filteredWorkers(m: *Metrics, a: std.mem.Allocator, active_only: bool, name: ?[]const u8, session: ?u64) ![]WorkerDto {
+        var snapshot = try m.snapshotWorkers(active_only, name, session);
+        defer snapshot.deinit();
+        const out = try a.alloc(WorkerDto, snapshot.items.len);
+        errdefer a.free(out);
+        var initialized: usize = 0;
+        errdefer for (out[0..initialized]) |row| {
+            a.free(row.userAgent);
+            a.free(row.extranonce1);
+        };
+        for (snapshot.items, out) |*w, *row| {
+            const agent = try a.dupe(u8, w.agent.text());
+            errdefer a.free(agent);
+            const ex1 = try a.dupe(u8, w.ex1.text());
+            row.* = .{ .userAgent = agent, .extranonce1 = ex1, .active = w.active, .startTime = w.start_ms, .lastSeen = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .bestDifficulty = w.best, .difficulty = w.diff, .hashRate = w.hashrate };
+            initialized += 1;
         }
         return out;
     }
-    pub fn blocks(m: *Metrics, a: std.mem.Allocator) ![]BlockDto {
+    pub fn shares(m: *Metrics, a: std.mem.Allocator) ![]ShareDto {
+        var snapshot: [128]Share = undefined;
         m.mutex.lock();
-        defer m.mutex.unlock();
-        const out = try a.alloc(BlockDto, m.blocks_list.items.len);
+        const count = m.share_count;
+        for (snapshot[0..count], 0..) |*s, i| s.* = m.shares_ring[(m.share_next + 128 - 1 - i) % 128];
+        m.mutex.unlock();
+        const out = try a.alloc(ShareDto, count);
+        errdefer a.free(out);
+        var initialized: usize = 0;
+        errdefer for (out[0..initialized]) |row| {
+            a.free(row.userAgent);
+            a.free(row.extranonce1);
+            a.free(row.hash);
+        };
         for (out, 0..) |*o, i| {
-            const b = &m.blocks_list.items[out.len - 1 - i];
-            o.* = .{ .hash = try btc.display(a, b.hash), .height = b.height, .userAgent = try a.dupe(u8, b.identity.agent.text()), .extranonce1 = try a.dupe(u8, b.identity.ex1.text()), .timestampMs = b.time, .result = try a.dupe(u8, b.result.text()), .accepted = b.accepted };
+            const s = &snapshot[i];
+            const agent = try a.dupe(u8, s.identity.agent.text());
+            errdefer a.free(agent);
+            const ex1 = try a.dupe(u8, s.identity.ex1.text());
+            errdefer a.free(ex1);
+            const hash = try btc.display(a, s.hash);
+            o.* = .{ .userAgent = agent, .extranonce1 = ex1, .hash = hash, .difficulty = s.difficulty, .assignedDifficulty = s.assigned, .timestampMs = s.time, .isBlock = s.block };
+            initialized += 1;
+        }
+        return out;
+    }
+    fn snapshotBlocks(m: *Metrics) !rt.List(Block) {
+        var snapshot = rt.List(Block).init(rt.alloc);
+        errdefer snapshot.deinit();
+        while (true) {
+            m.mutex.lock();
+            const count = m.blocks_list.items.len;
+            if (snapshot.capacity < count) {
+                m.mutex.unlock();
+                try snapshot.ensureTotalCapacity(count);
+                continue;
+            }
+            snapshot.appendSliceAssumeCapacity(m.blocks_list.items);
+            m.mutex.unlock();
+            return snapshot;
+        }
+    }
+    pub fn blocks(m: *Metrics, a: std.mem.Allocator) ![]BlockDto {
+        var snapshot = try m.snapshotBlocks();
+        defer snapshot.deinit();
+        const out = try a.alloc(BlockDto, snapshot.items.len);
+        errdefer a.free(out);
+        var initialized: usize = 0;
+        errdefer for (out[0..initialized]) |row| {
+            a.free(row.hash);
+            a.free(row.userAgent);
+            a.free(row.extranonce1);
+            a.free(row.result);
+        };
+        for (out, 0..) |*o, i| {
+            const b = &snapshot.items[out.len - 1 - i];
+            const hash = try btc.display(a, b.hash);
+            errdefer a.free(hash);
+            const agent = try a.dupe(u8, b.identity.agent.text());
+            errdefer a.free(agent);
+            const ex1 = try a.dupe(u8, b.identity.ex1.text());
+            errdefer a.free(ex1);
+            const result = try a.dupe(u8, b.result.text());
+            o.* = .{ .hash = hash, .height = b.height, .userAgent = agent, .extranonce1 = ex1, .timestampMs = b.time, .result = result, .accepted = b.accepted };
+            initialized += 1;
         }
         return out;
     }
@@ -272,23 +354,26 @@ pub const Metrics = struct {
         return out;
     }
     pub fn workerChart(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]Point {
+        const out = try a.alloc(Point, 120);
+        var work: [120]f64 = @splat(0);
+        var count: usize = 0;
         m.mutex.lock();
-        defer m.mutex.unlock();
         const now = rt.now();
         const epoch = @divFloor(now, 5000);
-        const out = try a.alloc(Point, 120);
-        for (out, 0..) |*point, index| {
-            const tick = epoch - 119 + @as(i64, @intCast(index));
-            var work: f64 = 0;
-            var count: usize = 0;
-            var it = m.workers_map.valueIterator();
-            while (it.next()) |w| {
-                if (!std.mem.eql(u8, w.name.text(), name) or (session != null and w.id != session.?)) continue;
+        var it = m.workers_map.valueIterator();
+        while (it.next()) |w| {
+            if (!std.mem.eql(u8, w.name.text(), name) or (session != null and w.id != session.?)) continue;
+            if (w.active) count += 1;
+            for (&work, 0..) |*total_work, index| {
+                const tick = epoch - 119 + @as(i64, @intCast(index));
                 const b = w.buckets[@intCast(@mod(tick, 121))];
-                if (b.epoch == tick) work += b.work;
-                if (w.active) count += 1;
+                if (b.epoch == tick) total_work.* += b.work;
             }
-            point.* = .{ .time = tick * 5000, .hashrate = work * 4294967296.0 / 5, .workers = count };
+        }
+        m.mutex.unlock();
+        for (out, work, 0..) |*point, total_work, index| {
+            const tick = epoch - 119 + @as(i64, @intCast(index));
+            point.* = .{ .time = tick * 5000, .hashrate = total_work * 4294967296.0 / 5, .workers = count };
         }
         return out;
     }
@@ -296,14 +381,30 @@ pub const Metrics = struct {
         var arena = std.heap.ArenaAllocator.init(rt.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        m.mutex.lock();
-        const saved = blk: {
-            defer m.mutex.unlock();
+        var blocks_snapshot = rt.List(Block).init(rt.alloc);
+        defer blocks_snapshot.deinit();
+        var points_snapshot = rt.List(Point).init(rt.alloc);
+        defer points_snapshot.deinit();
+        const state = while (true) {
+            m.mutex.lock();
+            const block_count = m.blocks_list.items.len;
+            const point_count = m.points.items.len;
+            if (blocks_snapshot.capacity < block_count or points_snapshot.capacity < point_count) {
+                m.mutex.unlock();
+                try blocks_snapshot.ensureTotalCapacity(block_count);
+                try points_snapshot.ensureTotalCapacity(point_count);
+                continue;
+            }
             m.pruneChartLocked(rt.now());
-            const blocks_out = try a.alloc(SavedBlock, m.blocks_list.items.len);
-            for (m.blocks_list.items, blocks_out) |*entry, *saved_block| saved_block.* = .{ .hash = try btc.display(a, entry.hash), .height = entry.height, .userAgent = try a.dupe(u8, entry.identity.agent.text()), .extranonce1 = try a.dupe(u8, entry.identity.ex1.text()), .timestampMs = entry.time, .result = try a.dupe(u8, entry.result.text()), .accepted = entry.accepted };
-            break :blk Saved{ .totals = m.total, .blocks = blocks_out, .chart = try a.dupe(Point, m.points.items), .best_share = m.best_share_buckets, .best_share_agent = try a.dupe(u8, m.best_share_agent.text()) };
+            blocks_snapshot.appendSliceAssumeCapacity(m.blocks_list.items);
+            points_snapshot.appendSliceAssumeCapacity(m.points.items);
+            const snapshot_state = .{ .totals = m.total, .best_share = m.best_share_buckets, .best_share_agent = m.best_share_agent };
+            m.mutex.unlock();
+            break snapshot_state;
         };
+        const blocks_out = try a.alloc(SavedBlock, blocks_snapshot.items.len);
+        for (blocks_snapshot.items, blocks_out) |*entry, *saved_block| saved_block.* = .{ .hash = try btc.display(a, entry.hash), .height = entry.height, .userAgent = try a.dupe(u8, entry.identity.agent.text()), .extranonce1 = try a.dupe(u8, entry.identity.ex1.text()), .timestampMs = entry.time, .result = try a.dupe(u8, entry.result.text()), .accepted = entry.accepted };
+        const saved: Saved = .{ .totals = state.totals, .blocks = blocks_out, .chart = points_snapshot.items, .best_share = state.best_share, .best_share_agent = state.best_share_agent.text() };
         const bytes = try rt.json(a, saved);
         try rt.atomicFile(path, bytes);
     }

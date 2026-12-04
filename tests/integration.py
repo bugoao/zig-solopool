@@ -13,12 +13,15 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_port_lock = threading.Lock()
+_claimed_ports = set()
 
 
 def sha256d(data):
@@ -26,9 +29,15 @@ def sha256d(data):
 
 
 def available_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    with _port_lock:
+        for _ in range(128):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+                if port not in _claimed_ports:
+                    _claimed_ports.add(port)
+                    return port
+    raise RuntimeError("Unable to allocate an unclaimed loopback port after 128 attempts")
 
 
 def until(operation, timeout=20, description="condition"):

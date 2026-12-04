@@ -6,9 +6,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ci", ROOT / "scripts/ci.py")
@@ -59,6 +62,65 @@ class CollectionTests(unittest.TestCase):
                 self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 12)
             finally:
                 ci.ROOT = old_root
+
+
+class AvailablePortTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("port_test_integration", ROOT / "tests/integration.py")
+        self.integration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.integration)
+
+    def sockets(self, candidates):
+        candidates = iter(candidates)
+        guard = threading.Lock()
+        opened = []
+
+        def create():
+            with guard:
+                port = next(candidates)
+                sock = mock.MagicMock()
+                sock.__enter__.return_value = sock
+                sock.getsockname.return_value = ("127.0.0.1", port)
+                opened.append(sock)
+                return sock
+
+        return mock.Mock(socket=mock.Mock(side_effect=create)), opened
+
+    def test_available_port_when_candidate_repeats_returns_the_next_unique_port(self):
+        sockets, opened = self.sockets([41000, 41000, 41001])
+        with mock.patch.object(self.integration, "socket", sockets):
+            self.assertEqual(self.integration.available_port(), 41000)
+            self.assertEqual(self.integration.available_port(), 41001)
+        self.assertEqual(len(opened), 3)
+        for sock in opened:
+            sock.bind.assert_called_once_with(("127.0.0.1", 0))
+            sock.__exit__.assert_called_once()
+
+    def test_available_port_when_concurrent_candidates_repeat_returns_unique_ports(self):
+        count = 16
+        start = threading.Barrier(count)
+        sockets, opened = self.sockets(port for port in range(42000, 42000 + count) for _ in range(2))
+
+        def allocate(_):
+            start.wait(timeout=10)
+            return self.integration.available_port()
+
+        with mock.patch.object(self.integration, "socket", sockets):
+            with ThreadPoolExecutor(max_workers=count) as workers:
+                ports = list(workers.map(allocate, range(count)))
+        self.assertCountEqual(ports, range(42000, 42000 + count))
+        for sock in opened:
+            sock.__exit__.assert_called_once()
+
+    def test_available_port_when_candidates_are_exhausted_raises_a_bounded_error(self):
+        sockets, opened = self.sockets([43000] * 129)
+        with mock.patch.object(self.integration, "socket", sockets):
+            self.assertEqual(self.integration.available_port(), 43000)
+            with self.assertRaisesRegex(RuntimeError, "unclaimed loopback port.*128 attempts"):
+                self.integration.available_port()
+        self.assertEqual(len(opened), 129)
+        for sock in opened:
+            sock.__exit__.assert_called_once()
 
 
 class ProcessTreeTests(unittest.TestCase):

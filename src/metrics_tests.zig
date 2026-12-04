@@ -4,6 +4,346 @@ const metrics = @import("metrics.zig");
 
 const private_name = "bc1qprivatepayoutaddress.worker";
 
+const LockCheckingAllocator = struct {
+    backing: std.mem.Allocator,
+    mutex: *rt.Mutex,
+    locked_calls: usize = 0,
+    max_allocation_bytes: usize = std.math.maxInt(usize),
+    grow: ?struct { stats: *metrics.Metrics, operation: enum { workers, blocks } } = null,
+    grow_points: bool = false,
+    growth_failed: bool = false,
+
+    fn allocator(checker: *LockCheckingAllocator) std.mem.Allocator {
+        return .{ .ptr = checker, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn observe(checker: *LockCheckingAllocator) void {
+        if (checker.mutex.inner.tryLock()) {
+            checker.mutex.unlock();
+            if (checker.grow) |growth| {
+                checker.grow = null;
+                for (2..34) |id| switch (growth.operation) {
+                    .workers => growth.stats.connect(id, "worker", "Miner/2.0", "00000002", 64) catch {
+                        checker.growth_failed = true;
+                    },
+                    .blocks => {
+                        const hash: [32]u8 = @splat(@intCast(id));
+                        growth.stats.block(hash, @intCast(id), .{}, "queued", false);
+                        if (checker.grow_points) growth.stats.sample();
+                    },
+                };
+            }
+        } else checker.locked_calls += 1;
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const checker: *LockCheckingAllocator = @ptrCast(@alignCast(context));
+        checker.observe();
+        if (len > checker.max_allocation_bytes) return null;
+        return checker.backing.rawAlloc(len, alignment, return_address);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, return_address: usize) bool {
+        const checker: *LockCheckingAllocator = @ptrCast(@alignCast(context));
+        checker.observe();
+        if (len > checker.max_allocation_bytes) return false;
+        return checker.backing.rawResize(memory, alignment, len, return_address);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, return_address: usize) ?[*]u8 {
+        const checker: *LockCheckingAllocator = @ptrCast(@alignCast(context));
+        checker.observe();
+        if (len > checker.max_allocation_bytes) return null;
+        return checker.backing.rawRemap(memory, alignment, len, return_address);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const checker: *LockCheckingAllocator = @ptrCast(@alignCast(context));
+        checker.observe();
+        checker.backing.rawFree(memory, alignment, return_address);
+    }
+};
+
+const SnapshotOperation = enum { workers, shares, blocks, worker_chart, save };
+
+fn expectUnlockedSnapshotAllocations(comptime operation: SnapshotOperation) !void {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
+    stats.share(1, 32, 64, @splat(1), false, 100);
+    stats.block(@splat(2), 100, .{ .agent = metrics.Label.init("Miner/1.0"), .ex1 = metrics.Label.init("00000001") }, "queued", false);
+    stats.sample();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "unlocked-stats.json" });
+    defer std.testing.allocator.free(path);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex };
+    const a = checker.allocator();
+    rt.alloc = a;
+    defer rt.alloc = std.testing.allocator;
+    switch (operation) {
+        .workers => _ = try stats.workers(a, false),
+        .shares => _ = try stats.shares(a),
+        .blocks => _ = try stats.blocks(a),
+        .worker_chart => _ = try stats.workerChart(a, "worker", null),
+        .save => try stats.save(path),
+    }
+    try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
+}
+
+test "worker snapshots when queried allocate outside the metrics lock" {
+    try expectUnlockedSnapshotAllocations(.workers);
+}
+
+test "share snapshots when queried allocate outside the metrics lock" {
+    try expectUnlockedSnapshotAllocations(.shares);
+}
+
+test "block snapshots when queried allocate outside the metrics lock" {
+    try expectUnlockedSnapshotAllocations(.blocks);
+}
+
+test "worker chart when queried allocates outside the metrics lock" {
+    try expectUnlockedSnapshotAllocations(.worker_chart);
+}
+
+test "metrics persistence when saved allocates outside the metrics lock" {
+    try expectUnlockedSnapshotAllocations(.save);
+}
+
+test "worker chart when sessions share a name aggregates only the selected buckets" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
+    try stats.connect(2, "worker", "Miner/2.0", "00000002", 64);
+    try stats.connect(3, "other", "Miner/3.0", "00000003", 128);
+    _ = stats.disconnect(2);
+    const epoch = @divFloor(rt.now(), 5000);
+    const tick = epoch - 3;
+    const slot: usize = @intCast(@mod(tick, 121));
+    stats.workers_map.getPtr(1).?.buckets[slot] = .{ .epoch = tick, .work = 32 };
+    stats.workers_map.getPtr(2).?.buckets[slot] = .{ .epoch = tick, .work = 64 };
+    stats.workers_map.getPtr(3).?.buckets[slot] = .{ .epoch = tick, .work = 128 };
+    stats.workers_map.getPtr(1).?.buckets[@intCast(@mod(epoch - 1000, 121))] = .{ .epoch = epoch - 1000, .work = 1000 };
+    stats.workers_map.getPtr(1).?.buckets[@intCast(@mod(epoch + 1000, 121))] = .{ .epoch = epoch + 1000, .work = 2000 };
+    const all = try stats.workerChart(a, "worker", null);
+    const selected = try stats.workerChart(a, "worker", 2);
+    const missing = try stats.workerChart(a, "missing", null);
+    try std.testing.expectEqual(@as(usize, 120), all.len);
+    var saw_tick = false;
+    for (all) |point| {
+        try std.testing.expectEqual(@as(usize, 1), point.workers);
+        if (point.time == tick * 5000) {
+            saw_tick = true;
+            try std.testing.expectEqual(@as(f64, 96) * 4294967296.0 / 5, point.hashrate);
+        } else {
+            try std.testing.expectEqual(@as(f64, 0), point.hashrate);
+        }
+    }
+    try std.testing.expect(saw_tick);
+    for (selected) |point| {
+        try std.testing.expectEqual(@as(usize, 0), point.workers);
+        try std.testing.expectEqual(if (point.time == tick * 5000) @as(f64, 64) * 4294967296.0 / 5 else @as(f64, 0), point.hashrate);
+    }
+    for (missing) |point| {
+        try std.testing.expectEqual(@as(usize, 0), point.workers);
+        try std.testing.expectEqual(@as(f64, 0), point.hashrate);
+    }
+}
+
+test "metric snapshots when source identities change keep their original owned values" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    try stats.connect(1, private_name, "OriginalMiner", "00000001", 32);
+    stats.share(1, 32, 64, @splat(1), false, 100);
+    stats.block(@splat(2), 100, .{ .agent = metrics.Label.init("OriginalMiner"), .ex1 = metrics.Label.init("00000001") }, "queued", false);
+    const workers = try stats.workers(a, false);
+    const shares = try stats.shares(a);
+    const blocks = try stats.blocks(a);
+    stats.workers_map.getPtr(1).?.agent = metrics.Label.init("ReplacementMiner");
+    stats.workers_map.getPtr(1).?.ex1 = metrics.Label.init("ffffffff");
+    for (0..129) |_| stats.share(1, 32, 128, @splat(3), false, 100);
+    stats.block(@splat(2), 100, .{ .agent = metrics.Label.init("ReplacementMiner"), .ex1 = metrics.Label.init("ffffffff") }, "accepted", true);
+    try std.testing.expectEqualStrings("OriginalMiner", workers[0].userAgent);
+    try std.testing.expectEqualStrings("00000001", workers[0].extranonce1);
+    try std.testing.expectEqualStrings("OriginalMiner", shares[0].userAgent);
+    try std.testing.expectEqualStrings("00000001", shares[0].extranonce1);
+    try std.testing.expectEqualStrings("OriginalMiner", blocks[0].userAgent);
+    try std.testing.expectEqualStrings("00000001", blocks[0].extranonce1);
+    try std.testing.expectEqualStrings("queued", blocks[0].result);
+    try std.testing.expect(!blocks[0].accepted);
+    try expectPublicRows(a, workers);
+    try expectPublicRows(a, shares);
+    try expectPublicRows(a, blocks);
+}
+
+test "worker snapshots when records grow between locks include the new records" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex, .grow = .{ .stats = &stats, .operation = .workers } };
+    rt.alloc = checker.allocator();
+    defer rt.alloc = std.testing.allocator;
+    const rows = try stats.workers(checker.allocator(), false);
+    try std.testing.expectEqual(@as(usize, 33), rows.len);
+    try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
+    try std.testing.expect(!checker.growth_failed);
+}
+
+test "worker snapshots when no workers match need no temporary allocation" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    rt.alloc = failing.allocator();
+    defer rt.alloc = std.testing.allocator;
+    const rows = try stats.clientWorkers(std.testing.allocator, "missing", null);
+    defer std.testing.allocator.free(rows);
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+}
+
+test "worker snapshots when one session matches fit a small allocation budget" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    for (1..129) |id| try stats.connect(id, "worker", "Miner/1.0", "00000001", 32);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex, .max_allocation_bytes = 8192 };
+    rt.alloc = checker.allocator();
+    defer rt.alloc = std.testing.allocator;
+    const rows = try stats.clientWorkers(arena.allocator(), "worker", 64);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("Miner/1.0", rows[0].userAgent);
+    try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
+}
+
+test "block snapshots when records grow between locks include the new records" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    stats.block(@splat(1), 1, .{}, "queued", false);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex, .grow = .{ .stats = &stats, .operation = .blocks } };
+    rt.alloc = checker.allocator();
+    defer rt.alloc = std.testing.allocator;
+    const rows = try stats.blocks(checker.allocator());
+    try std.testing.expectEqual(@as(usize, 33), rows.len);
+    try std.testing.expectEqual(@as(u32, 33), rows[0].height);
+    try std.testing.expectEqual(@as(u32, 1), rows[32].height);
+    try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
+}
+
+test "metrics persistence when lists grow between locks saves a consistent snapshot" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    stats.block(@splat(1), 1, .{}, "queued", false);
+    stats.sample();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "growing-stats.json" });
+    defer std.testing.allocator.free(path);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex, .grow = .{ .stats = &stats, .operation = .blocks }, .grow_points = true };
+    rt.alloc = checker.allocator();
+    defer rt.alloc = std.testing.allocator;
+    try stats.save(path);
+    const bytes = try rt.readFile(arena.allocator(), path, 1024 * 1024);
+    var saved = try rt.parse(arena.allocator(), bytes);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(usize, 33), rt.get(saved.value, "blocks").array.items.len);
+    try std.testing.expectEqual(@as(usize, 33), rt.get(saved.value, "chart").array.items.len);
+    try std.testing.expectEqual(@as(i64, 33), rt.get(rt.get(saved.value, "totals"), "blocks_found").integer);
+    try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
+}
+
+fn exerciseSnapshotAllocationFailures(a: std.mem.Allocator, operation: SnapshotOperation) !void {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    for (1..3) |id| {
+        try stats.connect(id, "worker", "Miner/1.0", "00000001", 32);
+        stats.share(id, 32, 64, @splat(@intCast(id)), false, 100);
+        stats.block(@splat(@intCast(id)), @intCast(id), .{ .agent = metrics.Label.init("Miner/1.0"), .ex1 = metrics.Label.init("00000001") }, "queued", false);
+    }
+    stats.sample();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "allocation-failure-stats.json" });
+    defer std.testing.allocator.free(path);
+    rt.alloc = a;
+    defer rt.alloc = std.testing.allocator;
+    // Every return, including OutOfMemory, must leave the share mutex available.
+    defer {
+        std.debug.assert(stats.mutex.inner.tryLock());
+        stats.mutex.unlock();
+    }
+    switch (operation) {
+        .workers => {
+            const rows = try stats.workers(a, false);
+            defer a.free(rows);
+            for (rows) |row| {
+                a.free(row.userAgent);
+                a.free(row.extranonce1);
+            }
+        },
+        .shares => {
+            const rows = try stats.shares(a);
+            defer a.free(rows);
+            for (rows) |row| {
+                a.free(row.userAgent);
+                a.free(row.extranonce1);
+                a.free(row.hash);
+            }
+        },
+        .blocks => {
+            const rows = try stats.blocks(a);
+            defer a.free(rows);
+            for (rows) |row| {
+                a.free(row.hash);
+                a.free(row.userAgent);
+                a.free(row.extranonce1);
+                a.free(row.result);
+            }
+        },
+        .worker_chart => a.free(try stats.workerChart(a, "worker", null)),
+        .save => try stats.save(path),
+    }
+}
+
+test "metric snapshots when allocations fail release temporary memory and unlock" {
+    for (std.enums.values(SnapshotOperation)) |operation| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseSnapshotAllocationFailures, .{operation});
+    }
+}
+
 fn expectPublicRows(a: std.mem.Allocator, rows: anytype) !void {
     const encoded = try rt.json(a, rows);
     try std.testing.expect(std.mem.indexOf(u8, encoded, private_name) == null);
