@@ -9,15 +9,14 @@ pub const Settings = struct { enabled: bool = true, targetPeers: u16 = 30, inact
 pub const SettingsPatch = struct { enabled: ?bool = null, targetPeers: ?u16 = null, inactiveHours: ?u16 = null, enableIpv6: ?bool = null, fixedInactiveHours: ?u16 = null };
 pub const ImportResult = struct { added: usize = 0, skippedDuplicate: usize = 0, skippedExisting: usize = 0, skippedBlocked: usize = 0 };
 const BlockReason = enum { unknown, removed, retry_expired, fixed_inactive, auto_inactive };
-const Blocked = struct { peer: Label, reason: BlockReason, blockedMs: ?i64 };
+const Blocked = struct { peer: Label, reason: BlockReason = .unknown, blockedMs: ?i64 = null };
 const Record = struct { peer: Label, fixed: bool = false, automatic: bool = false, configured: bool = false, wins: u64 = 0, last_win: i64 = 0, fixed_since: i64 = 0, selected: i64 = 0 };
 const max_candidates = 4096;
-const candidate_max_age_ms: i64 = 30 * 86400000;
-const PersistedCandidate = struct { peer: []const u8, time_ms: i64 };
-const State = struct { version: u32 = 3, settings: Settings, records: []const Record, blacklist: []const Blocked };
+const State = struct { version: u32 = 4, settings: Settings, records: []const AddressRecord, blacklist: []const []const u8 };
 fn LoadedState(comptime Entry: type) type {
     return struct { version: u32, settings: Settings, records: []Record, blacklist: []Entry, candidates: []p2p.Candidate = &.{} };
 }
+const AddressRecord = struct { peer: []const u8, fixed: bool, automatic: bool, wins: u64, last_win: i64, fixed_since: i64, selected: i64 };
 const seeds = [_][]const u8{ "seed.bitcoin.sipa.be:8333", "dnsseed.bluematt.me:8333", "seed.bitcoin.jonasschnelli.ch:8333", "seed.bitcoin.sprovoost.nl:8333", "dnsseed.emzy.de:8333", "seed.bitcoin.wiz.biz:8333" };
 const discovery_interval_ms = 20_000;
 const discovery_parallelism = 2;
@@ -29,7 +28,7 @@ const peer_loss_window_ms = 30_000;
 const probe_limit = 4;
 const Probe = struct { peer: Label = .{}, instance: u64 = 0 };
 const DiscoveryBatch = struct { items: [max_discovery_sources]Label = @splat(.{}), len: usize = 0 };
-const Discovery = struct { state: enum { idle, queued, running, disabled } = .idle, startedMs: i64 = 0, completedMs: i64 = 0, candidatesAdded: usize = 0, lastError: []const u8 = "" };
+const Discovery = struct { state: enum { idle, queued, running, paused, disabled } = .idle, startedMs: i64 = 0, completedMs: i64 = 0, candidatesAdded: usize = 0, lastError: []const u8 = "" };
 const Status = struct {
     settings: Settings,
     available: bool,
@@ -43,11 +42,7 @@ const Status = struct {
 };
 pub const Page = struct { search: []const u8 = "", offset: usize = 0, limit: usize = 50 };
 const BlockedRow = struct { peer: []const u8, reason: BlockReason, blockedMs: ?i64 };
-const CandidateRow = struct {
-    peer: []const u8,
-    lastSeenMs: i64,
-    state: enum { eligible, configured, fixed, automatic, blocked, ipv6_disabled, expired },
-};
+const CandidateRow = struct { peer: []const u8, lastSeenMs: i64, state: enum { eligible, configured, fixed, automatic, blocked, ipv6_disabled } };
 
 pub const Manager = struct {
     config: *const Config,
@@ -66,7 +61,9 @@ pub const Manager = struct {
     discovery_active: [discovery_parallelism]?*p2p.Peer = @splat(null),
     discovery_cooldowns: std.AutoHashMap(Label, i64),
     discovery_wake: std.Io.Condition = .init,
-    discovery_requested: bool = true,
+    discovery_requested: bool = false,
+    discovery_manual: bool = false,
+    discovery_refill: bool = true,
     discovery_generation: u64 = 0,
     discovery_running: bool = false,
     discovery_started_ms: i64 = 0,
@@ -83,30 +80,38 @@ pub const Manager = struct {
     last_error: Label = .{},
     dirty: bool = false,
     address_dirty: bool = false,
-    legacy_candidates_pending: bool = false,
+    history_dirty: bool = false,
     mirrored_fixed: [128]Label = undefined,
     mirrored_count: ?usize = null,
     mirror_warned: bool = false,
     address_warned: bool = false,
-    history_dirty: bool = false,
     first_offline_mono: ?i64 = null,
     offline_warned: bool = false,
 
     const Backup = struct {
         records: []Record,
         blacklist: []Blocked,
+        candidates: []p2p.Candidate,
         settings: Settings,
         dirty: bool,
+        address_dirty: bool,
+        history_dirty: bool,
+        discovery_refill: bool,
         fn capture(m: *Manager, a: std.mem.Allocator) !Backup {
-            return .{ .records = try a.dupe(Record, m.records.items), .blacklist = try a.dupe(Blocked, m.blacklist.items), .settings = m.settings, .dirty = m.dirty };
+            return .{ .records = try a.dupe(Record, m.records.items), .blacklist = try a.dupe(Blocked, m.blacklist.items), .candidates = try a.dupe(p2p.Candidate, m.candidates.items), .settings = m.settings, .dirty = m.dirty, .address_dirty = m.address_dirty, .history_dirty = m.history_dirty, .discovery_refill = m.discovery_refill };
         }
         fn restore(b: Backup, m: *Manager) void {
             m.records.clearRetainingCapacity();
             m.records.appendSliceAssumeCapacity(b.records);
             m.blacklist.clearRetainingCapacity();
             m.blacklist.appendSliceAssumeCapacity(b.blacklist);
+            m.candidates.clearRetainingCapacity();
+            m.candidates.appendSliceAssumeCapacity(b.candidates);
             m.settings = b.settings;
             m.dirty = b.dirty;
+            m.address_dirty = b.address_dirty;
+            m.history_dirty = b.history_dirty;
+            m.discovery_refill = b.discovery_refill;
         }
     };
 
@@ -160,13 +165,62 @@ pub const Manager = struct {
     fn blacklisted(m: *Manager, text: []const u8) bool {
         return m.blockedIndex(text) != null;
     }
+    fn removeCandidate(m: *Manager, text: []const u8) bool {
+        for (m.candidates.items, 0..) |candidate, index| if (std.mem.eql(u8, candidate.peer.text(), text)) {
+            _ = m.candidates.orderedRemove(index);
+            m.address_dirty = true;
+            m.updateRefillStateLocked();
+            return true;
+        };
+        return false;
+    }
+    fn updateRefillStateLocked(m: *Manager) void {
+        const was_refilling = m.discovery_refill;
+        defer if (!was_refilling and m.discovery_refill) m.discovery_wake.signal(rt.io);
+        if (!m.available() or !m.settings.enabled) {
+            m.discovery_refill = false;
+            return;
+        }
+        if (m.candidates.items.len < m.refillThreshold()) m.discovery_refill = true else if (m.candidates.items.len >= max_candidates) m.discovery_refill = false;
+    }
+    fn refillThreshold(m: *Manager) usize {
+        return @min(max_candidates, @as(usize, m.settings.targetPeers) * 5);
+    }
+    fn candidateExcluded(m: *Manager, peer: *const Label) bool {
+        return m.blacklisted(peer.text()) or m.findRecord(peer.text()) != null or (!m.settings.enableIpv6 and std.mem.startsWith(u8, peer.text(), "["));
+    }
+    fn sanitizeCandidatesLocked(m: *Manager) !void {
+        var known = std.AutoHashMap(Label, void).init(rt.alloc);
+        defer known.deinit();
+        try known.ensureTotalCapacity(@intCast(@min(max_candidates, m.candidates.items.len)));
+        var retained: usize = 0;
+        for (m.candidates.items) |entry| {
+            var candidate = entry;
+            m.normalizeCandidate(&candidate) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                m.address_dirty = true;
+                continue;
+            };
+            if (retained == max_candidates or m.candidateExcluded(&candidate.peer) or known.contains(candidate.peer)) {
+                m.address_dirty = true;
+                continue;
+            }
+            known.putAssumeCapacity(candidate.peer, {});
+            if (!std.mem.eql(u8, entry.peer.text(), candidate.peer.text())) m.address_dirty = true;
+            m.candidates.items[retained] = candidate;
+            retained += 1;
+        }
+        m.candidates.shrinkRetainingCapacity(retained);
+        m.updateRefillStateLocked();
+    }
     fn blockedIndex(m: *Manager, text: []const u8) ?usize {
         for (m.blacklist.items, 0..) |b, i| if (std.mem.eql(u8, b.peer.text(), text)) return i;
         return null;
     }
     fn blacklistPeer(m: *Manager, text: []const u8, reason: BlockReason, now: i64) !void {
         if (m.blacklisted(text)) return;
-        if (m.blacklist.items.len >= 4096) _ = m.blacklist.orderedRemove(0);
+        _ = m.removeCandidate(text);
+        if (m.blacklist.items.len >= max_candidates) _ = m.blacklist.orderedRemove(0);
         try m.blacklist.append(.{ .peer = Label.init(text), .reason = reason, .blockedMs = now });
     }
     fn unblacklist(m: *Manager, text: []const u8) void {
@@ -186,6 +240,15 @@ pub const Manager = struct {
         };
         return count;
     }
+    fn pruneInactiveRecordsLocked(m: *Manager) void {
+        var i: usize = 0;
+        while (i < m.records.items.len) {
+            const entry = m.records.items[i];
+            if (!entry.fixed and !entry.automatic and !entry.configured and !m.blacklisted(entry.peer.text())) {
+                _ = m.records.orderedRemove(i);
+            } else i += 1;
+        }
+    }
     fn syncLocked(m: *Manager) void {
         for (m.live.items) |p| m.syncPeerLocked(p);
     }
@@ -200,34 +263,39 @@ pub const Manager = struct {
         }
     }
     fn saveLocked(m: *Manager) !void {
-        if (m.address_dirty) {
-            if (m.legacy_candidates_pending) {
-                try m.saveAddressCacheLocked();
-            } else m.saveAddressCacheLocked() catch |err| {
-                if (!m.address_warned) rt.warn("peer address cache save failed", .{ .reason = @errorName(err) });
-                m.address_warned = true;
-            };
-        }
         m.syncLocked();
-        const bytes = try rt.json(rt.alloc, State{ .settings = m.settings, .records = m.records.items, .blacklist = m.blacklist.items });
-        defer rt.alloc.free(bytes);
-        // One authoritative rename commits settings, membership and history.
-        // A failed export mirror must not roll back an already committed state.
-        try rt.atomicFile(m.path, bytes);
-        m.dirty = false;
-        m.history_dirty = false;
+        try m.sanitizeCandidatesLocked();
+        if (m.dirty or m.history_dirty) try m.saveStateLocked();
+        if (m.address_dirty) m.saveAddressCacheLocked() catch |err| {
+            if (!m.address_warned) rt.warn("peer candidate pool save failed", .{ .reason = @errorName(err) });
+            m.address_warned = true;
+        };
         m.healthy.store(true, .release);
         m.syncMirrorLocked();
     }
-    fn saveAddressCacheLocked(m: *Manager) !void {
-        const persisted = try rt.alloc.alloc(PersistedCandidate, m.candidates.items.len);
-        defer rt.alloc.free(persisted);
-        for (m.candidates.items, persisted) |candidate, *saved| saved.* = .{ .peer = candidate.peer.text(), .time_ms = candidate.time_ms };
-        const bytes = try rt.json(rt.alloc, persisted);
-        defer rt.alloc.free(bytes);
+    fn saveStateLocked(m: *Manager) !void {
+        var arena = std.heap.ArenaAllocator.init(rt.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var records = rt.List(AddressRecord).init(a);
+        for (m.records.items) |*entry| if (entry.fixed or entry.automatic) {
+            try records.append(.{ .peer = entry.peer.text(), .fixed = entry.fixed, .automatic = entry.automatic, .wins = entry.wins, .last_win = entry.last_win, .fixed_since = entry.fixed_since, .selected = entry.selected });
+        };
+        const blocked = try a.alloc([]const u8, m.blacklist.items.len);
+        for (m.blacklist.items, blocked) |*entry, *peer| peer.* = entry.peer.text();
+        const bytes = try rt.json(a, State{ .settings = m.settings, .records = records.items, .blacklist = blocked });
         try rt.atomicFile(m.address_path, bytes);
+        m.dirty = false;
+        m.history_dirty = false;
+    }
+    fn saveAddressCacheLocked(m: *Manager) !void {
+        const peers = try rt.alloc.alloc([]const u8, m.candidates.items.len);
+        defer rt.alloc.free(peers);
+        for (m.candidates.items, peers) |*candidate, *peer| peer.* = candidate.peer.text();
+        const bytes = try rt.json(rt.alloc, peers);
+        defer rt.alloc.free(bytes);
+        try rt.atomicFile(m.path, bytes);
         m.address_dirty = false;
-        m.legacy_candidates_pending = false;
         m.address_warned = false;
     }
     fn syncMirrorLocked(m: *Manager) void {
@@ -250,128 +318,201 @@ pub const Manager = struct {
         if (!changed and m.mirrored_count == count) return;
         const mirror = try rt.json(rt.alloc, fixed[0..count]);
         defer rt.alloc.free(mirror);
-        try rt.atomicFile(m.mirror, mirror);
+        const existing = if (m.mirrored_count == null) rt.readFile(rt.alloc, m.mirror, 64 * 1024) catch null else null;
+        defer if (existing) |bytes| rt.alloc.free(bytes);
+        if (existing == null or !std.mem.eql(u8, existing.?, mirror)) try rt.atomicFile(m.mirror, mirror);
         for (fixed[0..count], m.mirrored_fixed[0..count]) |peer, *label| label.* = Label.init(peer);
         m.mirrored_count = count;
     }
     pub fn load(m: *Manager) !void {
-        const bytes = rt.readFileUnbounded(rt.alloc, m.path) catch |err| {
-            if (err == error.FileNotFound) {
-                try m.migrateMirror();
-                return m.loadAddressCache();
-            }
-            return err;
+        var had_v4_state = false;
+        var discard_legacy_pool = false;
+        const state_bytes = rt.readFileUnbounded(rt.alloc, m.address_path) catch |err| blk: {
+            if (err != error.FileNotFound) return err;
+            break :blk null;
         };
-        defer rt.alloc.free(bytes);
-        var parsed = rt.parse(rt.alloc, bytes) catch return error.InvalidPeerState;
-        defer parsed.deinit();
-        const version = rt.get(parsed.value, "version");
-        if (version == .null) {
-            const fixed = rt.get(parsed.value, "fixedPeers");
-            const old_fixed = if (fixed == .array) fixed else rt.get(parsed.value, "FixedPeers");
-            if (old_fixed == .array) {
-                if (old_fixed.array.items.len > 128) return error.InvalidPeerState;
-                for (old_fixed.array.items) |p| try m.addRecord(rt.str(p));
-            } else try m.migrateMirror();
-            return m.loadAddressCache();
+        if (state_bytes) |bytes| {
+            defer rt.alloc.free(bytes);
+            var root = rt.parse(rt.alloc, bytes) catch null;
+            if (root) |*parsed| {
+                defer parsed.deinit();
+                const version = rt.get(parsed.value, "version");
+                if (version == .integer and version.integer == 4) {
+                    var state = std.json.parseFromSlice(State, rt.alloc, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidPeerState;
+                    defer state.deinit();
+                    try m.loadStateV4(state.value);
+                    had_v4_state = true;
+                } else if (parsed.value != .array) return error.InvalidPeerState;
+            } else return error.InvalidPeerState;
         }
-        if (version != .integer or (version.integer != 1 and version.integer != 2 and version.integer != 3)) return error.InvalidPeerState;
+
+        if (!had_v4_state) {
+            const legacy_bytes = rt.readFileUnbounded(rt.alloc, m.path) catch |err| blk: {
+                if (err != error.FileNotFound) return err;
+                break :blk null;
+            };
+            if (legacy_bytes) |bytes| {
+                defer rt.alloc.free(bytes);
+                var root = rt.parse(rt.alloc, bytes) catch return error.InvalidPeerState;
+                defer root.deinit();
+                const version = rt.get(root.value, "version");
+                if (version == .integer and (version.integer == 1 or version.integer == 2 or version.integer == 3)) {
+                    try m.loadLegacyState(bytes, @intCast(version.integer));
+                    discard_legacy_pool = true;
+                } else if (version == .null and root.value == .object) {
+                    const fixed = rt.get(root.value, "fixedPeers");
+                    const old_fixed = if (fixed == .array) fixed else rt.get(root.value, "FixedPeers");
+                    if (old_fixed == .array) {
+                        if (old_fixed.array.items.len > 128) return error.InvalidPeerState;
+                        for (old_fixed.array.items) |peer| try m.addRecord(rt.str(peer));
+                        m.dirty = true;
+                    } else try m.migrateMirror();
+                    discard_legacy_pool = true;
+                } else if (root.value != .array) return error.InvalidPeerState;
+            } else try m.migrateMirror();
+        }
+
+        if (m.config.bitcoind.p2p_fast_peer) |text| {
+            const peer = try m.parseSavedPeer(text);
+            (try m.record(peer.text())).configured = true;
+        }
+        if (discard_legacy_pool) {
+            m.candidates.clearRetainingCapacity();
+            m.address_dirty = true;
+        } else try m.loadCandidatePool();
+        m.discovery_refill = false;
+        m.updateRefillStateLocked();
+        if (!had_v4_state) m.dirty = true;
+    }
+    fn loadStateV4(m: *Manager, state: State) !void {
+        if (state.records.len > 257 or state.blacklist.len > max_candidates) return error.InvalidPeerState;
+        try validateSettings(state.settings);
+        var records = rt.List(Record).init(rt.alloc);
+        defer records.deinit();
+        var blacklist = rt.List(Blocked).init(rt.alloc);
+        defer blacklist.deinit();
+        var unique = std.AutoHashMap(Label, void).init(rt.alloc);
+        defer unique.deinit();
+        var fixed_count: usize = 0;
+        var auto_count: usize = 0;
+        for (state.records) |saved| {
+            const peer = try m.parseSavedPeer(saved.peer);
+            if ((try unique.getOrPut(peer)).found_existing or (saved.fixed and saved.automatic) or (!saved.fixed and !saved.automatic) or saved.last_win < 0 or saved.fixed_since < 0 or saved.selected < 0) return error.InvalidPeerState;
+            if (saved.fixed) fixed_count += 1;
+            if (saved.automatic) auto_count += 1;
+            try records.append(.{ .peer = peer, .fixed = saved.fixed, .automatic = saved.automatic, .wins = saved.wins, .last_win = saved.last_win, .fixed_since = saved.fixed_since, .selected = saved.selected });
+        }
+        if (fixed_count > 128 or auto_count > 128) return error.InvalidPeerState;
+        unique.clearRetainingCapacity();
+        for (state.blacklist) |text| {
+            const peer = try m.parseSavedPeer(text);
+            if ((try unique.getOrPut(peer)).found_existing) return error.InvalidPeerState;
+            try blacklist.append(.{ .peer = peer });
+        }
+        for (records.items) |*entry| if (unique.contains(entry.peer)) {
+            entry.fixed = false;
+            entry.automatic = false;
+        };
+        try m.records.ensureUnusedCapacity(records.items.len);
+        try m.blacklist.ensureUnusedCapacity(blacklist.items.len);
+        m.records.appendSliceAssumeCapacity(records.items);
+        m.blacklist.appendSliceAssumeCapacity(blacklist.items);
+        m.settings = state.settings;
+    }
+    fn parseSavedPeer(m: *Manager, text: []const u8) !Label {
+        if (text.len == 0 or text.len > 256 or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidPeerState;
+        var peer = Label.init(text);
+        try normalizeLabel(&peer, try m.config.chain());
+        return peer;
+    }
+    fn loadLegacyState(m: *Manager, bytes: []const u8, version: u32) !void {
         var arena = std.heap.ArenaAllocator.init(rt.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const options: std.json.ParseOptions = .{ .allocate = .alloc_always };
-        const state = if (version.integer == 2 or version.integer == 3)
+        const old = if (version != 1)
             std.json.parseFromSliceLeaky(LoadedState(Blocked), a, bytes, options) catch return error.InvalidPeerState
         else blk: {
-            const old = std.json.parseFromSliceLeaky(LoadedState(Label), a, bytes, options) catch return error.InvalidPeerState;
-            if (old.blacklist.len > max_candidates) return error.InvalidPeerState;
-            const blacklist = try a.alloc(Blocked, old.blacklist.len);
-            for (old.blacklist, blacklist) |peer, *item| item.* = .{ .peer = peer, .reason = .unknown, .blockedMs = null };
-            break :blk LoadedState(Blocked){ .version = 1, .settings = old.settings, .records = old.records, .blacklist = blacklist, .candidates = old.candidates };
+            const v1 = std.json.parseFromSliceLeaky(LoadedState(Label), a, bytes, options) catch return error.InvalidPeerState;
+            if (v1.blacklist.len > max_candidates) return error.InvalidPeerState;
+            const blacklist = try a.alloc(Blocked, v1.blacklist.len);
+            for (v1.blacklist, blacklist) |peer, *item| item.* = .{ .peer = peer };
+            break :blk LoadedState(Blocked){ .version = 1, .settings = v1.settings, .records = v1.records, .blacklist = blacklist, .candidates = v1.candidates };
         };
-        if (state.records.len > max_candidates or state.blacklist.len > max_candidates or state.candidates.len > max_candidates) return error.InvalidPeerState;
-        try validateSettings(state.settings);
-        var unique = std.StringHashMap(void).init(rt.alloc);
-        defer unique.deinit();
-        var fixed: usize = 0;
-        for (state.records) |*r| {
-            r.configured = false;
-            try normalizeLabel(&r.peer, try m.config.chain());
-            if ((try unique.getOrPut(r.peer.text())).found_existing or (r.fixed and r.automatic) or r.last_win < 0 or r.fixed_since < 0 or r.selected < 0) return error.InvalidPeerState;
-            if (r.fixed) fixed += 1;
+        if (old.records.len > max_candidates or old.blacklist.len > max_candidates or old.candidates.len > max_candidates) return error.InvalidPeerState;
+        var records = rt.List(AddressRecord).init(a);
+        var unique = std.AutoHashMap(Label, void).init(a);
+        for (old.records) |saved| {
+            var peer = saved.peer;
+            try normalizeLabel(&peer, try m.config.chain());
+            if ((try unique.getOrPut(peer)).found_existing or (saved.fixed and saved.automatic) or saved.last_win < 0 or saved.fixed_since < 0 or saved.selected < 0) return error.InvalidPeerState;
+            if (saved.fixed or saved.automatic) try records.append(.{ .peer = try a.dupe(u8, peer.text()), .fixed = saved.fixed, .automatic = saved.automatic, .wins = saved.wins, .last_win = saved.last_win, .fixed_since = saved.fixed_since, .selected = saved.selected });
         }
-        if (fixed > 128) return error.InvalidPeerState;
-        unique.clearRetainingCapacity();
-        for (state.blacklist) |*b| {
-            try normalizeLabel(&b.peer, try m.config.chain());
-            if ((try unique.getOrPut(b.peer.text())).found_existing or (b.blockedMs orelse 0) < 0) return error.InvalidPeerState;
+        const blocked = try a.alloc([]const u8, old.blacklist.len);
+        for (old.blacklist, blocked) |entry, *text| {
+            var peer = entry.peer;
+            try normalizeLabel(&peer, try m.config.chain());
+            if ((entry.blockedMs orelse 0) < 0) return error.InvalidPeerState;
+            text.* = try a.dupe(u8, peer.text());
         }
-        unique.clearRetainingCapacity();
-        for (state.candidates) |*candidate| {
-            try m.normalizeCandidate(candidate);
-            if ((try unique.getOrPut(candidate.peer.text())).found_existing) return error.InvalidPeerState;
+        try m.loadStateV4(.{ .settings = old.settings, .records = records.items, .blacklist = blocked });
+        // Preserve reasons for this session; compact snapshots store addresses only.
+        for (old.blacklist, m.blacklist.items) |entry, *item| {
+            item.reason = entry.reason;
+            item.blockedMs = entry.blockedMs;
         }
-        // Validate everything before modifying the running manager.
-        try m.records.ensureUnusedCapacity(state.records.len);
-        try m.blacklist.ensureUnusedCapacity(state.blacklist.len);
-        try m.candidates.ensureUnusedCapacity(state.candidates.len);
-        m.settings = state.settings;
-        m.records.appendSliceAssumeCapacity(state.records);
-        m.blacklist.appendSliceAssumeCapacity(state.blacklist);
-        m.candidates.appendSliceAssumeCapacity(state.candidates);
-        m.legacy_candidates_pending = state.candidates.len > 0;
-        m.address_dirty = m.legacy_candidates_pending;
-        for (m.records.items) |*r| if (m.blacklisted(r.peer.text())) {
-            r.fixed = false;
-            r.automatic = false;
-        };
-        try m.loadAddressCache();
+        m.dirty = true;
+        m.address_dirty = true;
     }
-    fn loadAddressCache(m: *Manager) !void {
-        const bytes = rt.readFileUnbounded(rt.alloc, m.address_path) catch |err| {
-            if (err == error.FileNotFound) return;
-            if (err == error.OutOfMemory) return err;
-            rt.warn("peer address cache ignored", .{ .reason = @errorName(err) });
-            m.address_dirty = true;
-            return;
+    fn loadCandidatePool(m: *Manager) !void {
+        const bytes = rt.readFileUnbounded(rt.alloc, m.path) catch |err| {
+            if (err == error.FileNotFound) {
+                m.address_dirty = true;
+                return;
+            }
+            return err;
         };
         defer rt.alloc.free(bytes);
-        var parsed = std.json.parseFromSlice([]PersistedCandidate, rt.alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
-            rt.warn("peer address cache ignored", .{ .reason = @errorName(err) });
+        var parsed = std.json.parseFromSlice([]const []const u8, rt.alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            rt.warn("peer candidate pool ignored", .{ .reason = @errorName(err) });
             m.address_dirty = true;
             return;
         };
         defer parsed.deinit();
-        if (parsed.value.len > max_candidates) {
-            rt.warn("peer address cache ignored", .{ .reason = "TooManyCandidates", .count = parsed.value.len });
-            m.address_dirty = true;
-            return;
-        }
-        var loaded = rt.List(p2p.Candidate).init(rt.alloc);
-        defer loaded.deinit();
         const now = rt.now();
-        var invalid = false;
-        for (parsed.value) |saved| {
-            if (saved.peer.len == 0 or saved.peer.len > 256 or saved.time_ms < 0 or saved.time_ms < now - candidate_max_age_ms or saved.time_ms > now + 600000) {
-                invalid = true;
-                continue;
-            }
-            var candidate: p2p.Candidate = .{ .peer = Label.init(saved.peer), .time_ms = saved.time_ms };
-            m.normalizeCandidate(&candidate) catch {
-                invalid = true;
+        var known = std.AutoHashMap(Label, void).init(rt.alloc);
+        defer known.deinit();
+        try known.ensureTotalCapacity(max_candidates);
+        try m.candidates.ensureTotalCapacity(max_candidates);
+        for (parsed.value) |text| {
+            const peer = m.parseSavedPeer(text) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                m.address_dirty = true;
                 continue;
             };
-            try loaded.append(candidate);
+            var candidate: p2p.Candidate = .{ .peer = peer, .time_ms = now };
+            m.normalizeCandidate(&candidate) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                m.address_dirty = true;
+                continue;
+            };
+            if (m.candidates.items.len == max_candidates or m.candidateExcluded(&candidate.peer) or known.contains(candidate.peer)) {
+                m.address_dirty = true;
+                continue;
+            }
+            known.putAssumeCapacity(candidate.peer, {});
+            m.candidates.appendAssumeCapacity(candidate);
+            if (!std.mem.eql(u8, text, candidate.peer.text())) m.address_dirty = true;
         }
-        const legacy_candidates_pending = m.legacy_candidates_pending;
-        const combined_may_exceed_limit = m.candidates.items.len + loaded.items.len > max_candidates;
-        _ = try m.mergeCandidatesLocked(loaded.items);
-        m.address_dirty = legacy_candidates_pending or invalid or combined_may_exceed_limit;
     }
     fn normalizeCandidate(m: *Manager, candidate: *p2p.Candidate) !void {
         if (candidate.peer.len == 0 or candidate.peer.len > candidate.peer.data.len or candidate.time_ms < 0) return error.InvalidPeerState;
         const chain = try m.config.chain();
-        const endpoint = p2p.Endpoint.parse(candidate.peer.text(), chain) catch return error.InvalidPeerState;
+        const endpoint = p2p.Endpoint.parse(candidate.peer.text(), chain) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return error.InvalidPeerState;
+        };
         defer endpoint.deinit();
         const ip = std.Io.net.IpAddress.parse(endpoint.host, endpoint.port) catch return error.InvalidPeerState;
         const in_scope = if (m.config.p2p.regtest_discovery) p2p.loopbackIp(ip) else p2p.publicIp(ip);
@@ -405,7 +546,6 @@ pub const Manager = struct {
             (try m.record(endpoint.text)).configured = true;
         }
         errdefer m.stop();
-        m.dirty = true;
         try m.tickLocked();
         if (m.config.p2p.enabled) {
             rt.log("p2p manager started", .{ .fixed = m.fixedCount(), .automatic = m.autoCount(), .configured = m.config.bitcoind.p2p_fast_peer != null, .discovery = m.available() and m.settings.enabled });
@@ -496,7 +636,7 @@ pub const Manager = struct {
     }
     fn discoveryLocked(m: *Manager, a: std.mem.Allocator) !Discovery {
         return .{
-            .state = if (!m.available() or !m.settings.enabled) .disabled else if (m.discovery_running) .running else if (m.discovery_requested) .queued else .idle,
+            .state = if (!m.available() or !m.settings.enabled) .disabled else if (m.discovery_running) .running else if (m.discovery_requested or m.discovery_refill) .queued else if (m.candidates.items.len >= max_candidates) .paused else .idle,
             .startedMs = m.discovery_started_ms,
             .completedMs = m.discovery_completed_ms,
             .candidatesAdded = m.discovery_added,
@@ -507,10 +647,11 @@ pub const Manager = struct {
         m.gate.lock();
         defer m.gate.unlock();
         if (!m.available() or !m.settings.enabled or m.stopped.load(.acquire)) return error.DiscoveryUnavailable;
-        if (!m.discovery_running) {
-            m.discovery_requested = true;
-            m.discovery_cooldowns.clearRetainingCapacity();
-        }
+        if (m.candidates.items.len >= max_candidates and !m.discovery_running and !m.discovery_requested) return m.discoveryLocked(a);
+        if (m.discovery_running or m.discovery_requested) return m.discoveryLocked(a);
+        m.discovery_requested = true;
+        m.discovery_manual = true;
+        m.discovery_cooldowns.clearRetainingCapacity();
         m.discovery_wake.signal(rt.io);
         return m.discoveryLocked(a);
     }
@@ -534,13 +675,12 @@ pub const Manager = struct {
         defer m.gate.unlock();
         var items = rt.List(CandidateRow).init(a);
         var total: usize = 0;
-        const oldest = rt.now() - 30 * 86400000;
         for (m.candidates.items) |*entry| {
             const peer = entry.peer.text();
             if (std.ascii.findIgnoreCase(peer, page.search) == null) continue;
             if (total >= page.offset and items.items.len < page.limit) {
                 const r = m.findRecord(peer) orelse &Record{ .peer = .{} };
-                const state: @FieldType(CandidateRow, "state") = if (r.configured) .configured else if (r.fixed) .fixed else if (m.blacklisted(peer)) .blocked else if (r.automatic and m.settings.enabled) .automatic else if (entry.time_ms < oldest) .expired else if (!m.settings.enableIpv6 and std.mem.startsWith(u8, peer, "[")) .ipv6_disabled else .eligible;
+                const state: @FieldType(CandidateRow, "state") = if (r.configured) .configured else if (r.fixed) .fixed else if (m.blacklisted(peer)) .blocked else if (r.automatic and m.settings.enabled) .automatic else if (!m.settings.enableIpv6 and std.mem.startsWith(u8, peer, "[")) .ipv6_disabled else .eligible;
                 try items.append(.{ .peer = try a.dupe(u8, peer), .lastSeenMs = entry.time_ms, .state = state });
             }
             total += 1;
@@ -574,6 +714,7 @@ pub const Manager = struct {
         r.automatic = false;
         r.fixed_since = rt.now();
         m.unblacklist(endpoint.text);
+        _ = m.removeCandidate(endpoint.text);
         try m.commitPeerChangesLocked();
     }
     pub fn remove(m: *Manager, text: []const u8) !bool {
@@ -616,10 +757,6 @@ pub const Manager = struct {
                 result.skippedDuplicate += 1;
                 continue;
             }
-            if (m.blacklisted(text)) {
-                result.skippedBlocked += 1;
-                continue;
-            }
             if (m.findRecord(text)) |r| {
                 if (r.fixed or r.configured) {
                     result.skippedExisting += 1;
@@ -628,12 +765,15 @@ pub const Manager = struct {
             }
             if (m.fixedCount() >= 128) return error.FixedPeerLimit;
             try m.addRecord(text);
+            m.unblacklist(text);
+            _ = m.removeCandidate(text);
             result.added += 1;
         }
         if (result.added > 0) try m.commitPeerChangesLocked();
         return result;
     }
     fn commitPeerChangesLocked(m: *Manager) !void {
+        m.dirty = true;
         try m.saveLocked();
         m.applyRuntimeLocked();
     }
@@ -650,21 +790,25 @@ pub const Manager = struct {
         };
         try validateSettings(settings);
         if (std.meta.eql(settings, old)) return;
+        var arena = std.heap.ArenaAllocator.init(rt.alloc);
+        defer arena.deinit();
+        const backup = try Backup.capture(m, arena.allocator());
         m.settings = settings;
+        m.dirty = true;
         m.saveLocked() catch |err| {
-            m.settings = old;
+            backup.restore(m);
             return err;
         };
         if (!settings.enabled and old.enabled) {
             m.discovery_requested = false;
+            m.discovery_manual = false;
+            m.discovery_refill = false;
             m.discovery_generation +%= 1;
             for (m.discovery_active) |active| if (active) |p| p.stop();
             m.discovery_wake.signal(rt.io);
-        } else if (settings.enabled and (!old.enabled or settings.targetPeers > old.targetPeers or (settings.enableIpv6 and !old.enableIpv6))) {
-            if (!old.enabled or !m.discovery_running) {
-                m.discovery_requested = true;
-                m.discovery_cooldowns.clearRetainingCapacity();
-            }
+        } else if (settings.enabled and (!old.enabled or settings.targetPeers != old.targetPeers or (settings.enableIpv6 and !old.enableIpv6))) {
+            if (!old.enabled) m.discovery_cooldowns.clearRetainingCapacity();
+            m.discovery_refill = m.candidates.items.len < m.refillThreshold();
             m.discovery_wake.signal(rt.io);
         }
         m.tickLocked() catch |err| m.reportStorageError(err);
@@ -676,16 +820,17 @@ pub const Manager = struct {
         defer m.gate.unlock();
         const index = if (endpoint) |peer| m.blockedIndex(peer.text) orelse return false else null;
         if (m.blacklist.items.len == 0) return false;
-        const backup = try rt.alloc.dupe(Blocked, m.blacklist.items);
-        defer rt.alloc.free(backup);
+        var arena = std.heap.ArenaAllocator.init(rt.alloc);
+        defer arena.deinit();
+        const backup = try Backup.capture(m, arena.allocator());
+        errdefer backup.restore(m);
         if (index) |i| {
             _ = m.blacklist.orderedRemove(i);
         } else m.blacklist.clearRetainingCapacity();
-        m.saveLocked() catch |err| {
-            m.blacklist.clearRetainingCapacity();
-            m.blacklist.appendSliceAssumeCapacity(backup);
-            return err;
-        };
+        // Clearing a block makes an inactive address discoverable again.
+        m.pruneInactiveRecordsLocked();
+        m.dirty = true;
+        try m.saveLocked();
         return true;
     }
     pub fn probe(m: *Manager, text: []const u8) !f64 {
@@ -853,17 +998,10 @@ pub const Manager = struct {
             backup.restore(m);
             return err;
         };
-        if (m.dirty or m.history_dirty) {
+        if (m.dirty or m.history_dirty or m.address_dirty) {
             m.saveLocked() catch |err| {
                 backup.restore(m);
                 return err;
-            };
-        } else if (m.address_dirty) {
-            if (m.legacy_candidates_pending) {
-                try m.saveAddressCacheLocked();
-            } else m.saveAddressCacheLocked() catch |err| {
-                if (!m.address_warned) rt.warn("peer address cache save failed", .{ .reason = @errorName(err) });
-                m.address_warned = true;
             };
         }
         m.applyRuntimeLocked();
@@ -914,6 +1052,7 @@ pub const Manager = struct {
             try m.trimAutomatic();
             auto_count = m.settings.targetPeers;
         }
+        m.pruneInactiveRecordsLocked();
         if (select_auto and auto_count < m.settings.targetPeers and m.candidates.items.len > 0) try m.fillAutomatic(now, auto_count);
     }
     fn trimAutomatic(m: *Manager) !void {
@@ -945,35 +1084,21 @@ pub const Manager = struct {
         m.dirty = true;
     }
     fn fillAutomatic(m: *Manager, now: i64, selected: usize) !void {
-        const Choice = struct { candidate: *const p2p.Candidate, wins: u64, last_win: i64 };
-        var arena = std.heap.ArenaAllocator.init(rt.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var known = std.StringHashMap(*const Record).init(a);
-        for (m.records.items) |*r| try known.put(r.peer.text(), r);
-        var blocked = std.StringHashMap(void).init(a);
-        for (m.blacklist.items) |*entry| try blocked.put(entry.peer.text(), {});
-        var choices = rt.List(Choice).init(a);
-        for (m.candidates.items) |*candidate| {
-            const peer = candidate.peer.text();
-            if (candidate.time_ms < now - 30 * 86400000 or blocked.contains(peer)) continue;
-            if (!m.settings.enableIpv6 and std.mem.startsWith(u8, peer, "[")) continue;
-            const r = known.get(peer) orelse &Record{ .peer = .{} };
-            if (!r.fixed and !r.configured and !r.automatic) try choices.append(.{ .candidate = candidate, .wins = r.wins, .last_win = r.last_win });
-        }
-        std.mem.sort(Choice, choices.items, {}, struct {
-            fn less(_: void, x: Choice, y: Choice) bool {
-                if (x.wins != y.wins) return x.wins > y.wins;
-                if (x.last_win != y.last_win) return x.last_win > y.last_win;
-                if (x.candidate.time_ms != y.candidate.time_ms) return x.candidate.time_ms > y.candidate.time_ms;
-                return std.mem.order(u8, x.candidate.peer.text(), y.candidate.peer.text()) == .lt;
-            }
-        }.less);
-        for (choices.items[0..@min(choices.items.len, m.settings.targetPeers - selected)]) |choice| {
-            const r = try m.record(choice.candidate.peer.text());
+        try m.sanitizeCandidatesLocked();
+        const count = @min(m.candidates.items.len, m.settings.targetPeers - selected);
+        // Queue order is local first discovery order, independent of remote timestamps.
+        for (m.candidates.items[0..count]) |candidate| {
+            const r = try m.record(candidate.peer.text());
             r.automatic = true;
             r.selected = now;
             m.dirty = true;
+        }
+        if (count > 0) {
+            const remaining = m.candidates.items[count..];
+            std.mem.copyForwards(p2p.Candidate, m.candidates.items[0..remaining.len], remaining);
+            m.candidates.shrinkRetainingCapacity(remaining.len);
+            m.address_dirty = true;
+            m.updateRefillStateLocked();
         }
     }
     fn loop(m: *Manager) void {
@@ -1035,8 +1160,15 @@ pub const Manager = struct {
                 m.discovery_wake.waitUncancelable(rt.io, &m.gate.inner);
                 continue;
             }
+            if (m.candidates.items.len >= max_candidates) m.discovery_refill = false;
+            const automatic_due = m.discovery_refill and m.candidates.items.len < max_candidates;
+            if (!m.discovery_requested and !automatic_due) {
+                m.discovery_wake.waitUncancelable(rt.io, &m.gate.inner);
+                continue;
+            }
+            const manual = m.discovery_manual;
             const remaining = next_start - rt.mono();
-            if (remaining > 0 and !m.discovery_requested) {
+            if (!manual and remaining > 0) {
                 m.discovery_wake.waitTimeout(rt.io, &m.gate.inner, rt.timeout(remaining)) catch {};
                 continue;
             }
@@ -1044,6 +1176,7 @@ pub const Manager = struct {
                 m.discovery_error = Label.init(@errorName(err));
                 rt.debugLog("p2p discovery source selection failed", .{ .reason = @errorName(err) });
                 m.discovery_requested = false;
+                m.discovery_manual = false;
                 next_start = rt.mono() + discovery_interval_ms;
                 continue;
             };
@@ -1052,17 +1185,20 @@ pub const Manager = struct {
                     m.discovery_error = Label.init(@errorName(err));
                     rt.debugLog("p2p DNS source selection failed", .{ .reason = @errorName(err) });
                     m.discovery_requested = false;
+                    m.discovery_manual = false;
                     next_start = rt.mono() + discovery_interval_ms;
                     continue;
                 };
             }
             if (sources.len == 0) {
                 m.discovery_requested = false;
+                m.discovery_manual = false;
                 next_start = rt.mono() + discovery_interval_ms;
                 continue;
             }
             const generation = m.discovery_generation;
             m.discovery_requested = false;
+            m.discovery_manual = false;
             m.discovery_running = true;
             m.discovery_started_ms = rt.now();
             next_start = rt.mono() + discovery_interval_ms;
@@ -1078,7 +1214,7 @@ pub const Manager = struct {
                 continue;
             }
 
-            if (!outcome.found and !m.config.p2p.regtest_discovery) {
+            if (!manual and !outcome.found and !m.config.p2p.regtest_discovery and m.candidates.items.len < max_candidates) {
                 const fallback = m.discoverySourcesLocked(round, true) catch |err| blk: {
                     outcome.last_error = Label.init(@errorName(err));
                     break :blk DiscoveryBatch{};
@@ -1097,6 +1233,7 @@ pub const Manager = struct {
                 continue;
             }
             m.discovery_running = false;
+            m.updateRefillStateLocked();
             m.discovery_completed_ms = rt.now();
             m.discovery_added = outcome.added;
             m.discovery_error = if (outcome.found) .{} else outcome.last_error;
@@ -1139,10 +1276,9 @@ pub const Manager = struct {
         for (m.live.items) |peer| try m.appendDiscoverySourceLocked(&known, peer.endpoint.text);
 
         if (m.candidates.items.len > 0) {
-            const fresh = rt.now() - candidate_max_age_ms;
             for (0..m.candidates.items.len) |offset| {
                 const candidate = m.candidates.items[(round + offset) % m.candidates.items.len];
-                if (candidate.time_ms < fresh or (!m.settings.enableIpv6 and std.mem.startsWith(u8, candidate.peer.text(), "["))) continue;
+                if (!m.settings.enableIpv6 and std.mem.startsWith(u8, candidate.peer.text(), "[")) continue;
                 try m.appendDiscoverySourceLocked(&learned, candidate.peer.text());
                 if (learned.len == max_discovery_sources) break;
             }
@@ -1205,32 +1341,28 @@ pub const Manager = struct {
         return peer.discover();
     }
     fn mergeCandidatesLocked(m: *Manager, found: []const p2p.Candidate) !usize {
-        try m.candidates.ensureUnusedCapacity(found.len);
-        var known = std.StringHashMap(usize).init(rt.alloc);
+        try m.candidates.ensureUnusedCapacity(@min(found.len, max_candidates - m.candidates.items.len));
+        var known = std.AutoHashMap(Label, void).init(rt.alloc);
         defer known.deinit();
-        try known.ensureTotalCapacity(@intCast(m.candidates.items.len + found.len));
-        for (m.candidates.items, 0..) |*candidate, i| known.putAssumeCapacity(candidate.peer.text(), i);
+        try known.ensureTotalCapacity(@intCast(@min(max_candidates, m.candidates.items.len + found.len)));
+        for (m.candidates.items) |candidate| known.putAssumeCapacity(candidate.peer, {});
+        const now = rt.now();
         var added: usize = 0;
-        for (found) |candidate| {
-            if (known.get(candidate.peer.text())) |i| {
-                const old = &m.candidates.items[i];
-                if (old.time_ms < candidate.time_ms) {
-                    old.time_ms = candidate.time_ms;
-                    m.address_dirty = true;
-                }
-            } else {
-                const i = m.candidates.items.len;
-                m.candidates.appendAssumeCapacity(candidate);
-                known.putAssumeCapacity(m.candidates.items[i].peer.text(), i);
-                added += 1;
-            }
+        for (found) |entry| {
+            if (m.candidates.items.len >= max_candidates) break;
+            var candidate = entry;
+            m.normalizeCandidate(&candidate) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                continue;
+            };
+            if (m.candidateExcluded(&candidate.peer) or known.contains(candidate.peer)) continue;
+            candidate.time_ms = now;
+            m.candidates.appendAssumeCapacity(candidate);
+            m.address_dirty = true;
+            known.putAssumeCapacity(candidate.peer, {});
+            added += 1;
         }
-        if (m.candidates.items.len > max_candidates) {
-            const retained = m.candidates.items[m.candidates.items.len - max_candidates ..];
-            std.mem.copyForwards(p2p.Candidate, m.candidates.items[0..max_candidates], retained);
-            m.candidates.shrinkRetainingCapacity(max_candidates);
-        }
-        if (added > 0) m.address_dirty = true;
+        m.updateRefillStateLocked();
         return added;
     }
 };
@@ -1348,7 +1480,7 @@ test "peer state loads a main snapshot larger than the previous byte limit" {
 
     const snapshot = try rt.json(rt.alloc, State{ .settings = .{}, .records = &.{}, .blacklist = &.{} });
     defer rt.alloc.free(snapshot);
-    try writePaddedFile(m.path, snapshot, 16 * 1024 * 1024 + 1);
+    try writePaddedFile(m.address_path, snapshot, 16 * 1024 * 1024 + 1);
 
     try m.load();
     try std.testing.expectEqual(@as(usize, 0), m.records.items.len);
@@ -1388,7 +1520,7 @@ test "peer candidates are stored separately from the authoritative state" {
     m.address_dirty = true;
     try m.saveLocked();
 
-    const state = try rt.readFileUnbounded(rt.alloc, m.path);
+    const state = try rt.readFileUnbounded(rt.alloc, m.address_path);
     defer rt.alloc.free(state);
     try std.testing.expect(std.mem.indexOf(u8, state, "\"candidates\"") == null);
 
@@ -1396,11 +1528,13 @@ test "peer candidates are stored separately from the authoritative state" {
     defer rt.alloc.free(address_path);
     const addresses = try rt.readFileUnbounded(rt.alloc, address_path);
     defer rt.alloc.free(addresses);
-    try std.testing.expect(std.mem.indexOf(u8, addresses, "\"peer\":\"8.8.8.8:8333\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, addresses, "\"data\"") == null);
+    const pool = try rt.readFileUnbounded(rt.alloc, m.path);
+    defer rt.alloc.free(pool);
+    try std.testing.expectEqualStrings("[\"8.8.8.8:8333\"]", pool);
 }
 
-test "version two embedded candidates migrate to the address cache and reload" {
+test "version two state migrates to compact state and discards legacy candidates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(&tmp);
@@ -1417,18 +1551,17 @@ test "version two embedded candidates migrate to the address cache and reload" {
 
     try m.start();
 
-    const state = try rt.readFileUnbounded(rt.alloc, m.path);
+    const state = try rt.readFileUnbounded(rt.alloc, m.address_path);
     defer rt.alloc.free(state);
     var parsed_state = try rt.parse(rt.alloc, state);
     defer parsed_state.deinit();
-    try std.testing.expectEqual(@as(i64, 3), rt.get(parsed_state.value, "version").integer);
+    try std.testing.expectEqual(@as(i64, 4), rt.get(parsed_state.value, "version").integer);
     try std.testing.expect(rt.get(parsed_state.value, "candidates") == .null);
 
     var restored = try Manager.init(&c, &e);
     defer restored.deinit();
     try restored.load();
-    try std.testing.expectEqual(@as(usize, 1), restored.candidates.items.len);
-    try std.testing.expectEqualStrings("8.8.8.8:8333", restored.candidates.items[0].peer.text());
+    try std.testing.expectEqual(@as(usize, 0), restored.candidates.items.len);
 }
 
 test "peer address cache loads a file larger than the previous byte limit" {
@@ -1441,14 +1574,12 @@ test "peer address cache loads a file larger than the previous byte limit" {
     var m = try Manager.init(&c, &e);
     defer m.deinit();
 
-    const candidates = [_]struct { peer: []const u8, time_ms: i64 }{
-        .{ .peer = "8.8.8.8:8333", .time_ms = rt.now() },
-    };
+    const candidates = [_][]const u8{"8.8.8.8:8333"};
     const encoded = try rt.json(rt.alloc, &candidates);
     defer rt.alloc.free(encoded);
     const address_path = try std.fs.path.join(rt.alloc, &.{ path, "p2p-fast-addresses.json" });
     defer rt.alloc.free(address_path);
-    try writePaddedFile(address_path, encoded, 1024 * 1024 + 1);
+    try writePaddedFile(m.path, encoded, 1024 * 1024 + 1);
 
     try m.load();
     try std.testing.expectEqual(@as(usize, 1), m.candidates.items.len);
@@ -1480,9 +1611,9 @@ test "peer policy promotes winners expires inactive records and protects configu
     try std.testing.expect(restored.records.items[0].fixed);
     try std.testing.expectEqual(@as(u64, 2), restored.records.items[0].wins);
     try std.testing.expect(restored.blacklisted("9.9.9.9:8333"));
-    try std.testing.expect(!restored.records.items[3].configured);
+    try std.testing.expect(!(restored.findRecord("127.0.0.1:8333") orelse return error.TestUnexpectedResult).configured);
 }
-test "automatic candidate selection respects blacklist expiry IPv6 target and exhaustion" {
+test "automatic candidate selection respects blacklist IPv6 target and exhaustion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(&tmp);
@@ -1496,7 +1627,8 @@ test "automatic candidate selection respects blacklist expiry IPv6 target and ex
     try m.blacklistPeer("8.8.8.8:8333", .removed, rt.now());
     try m.candidates.appendSlice(&.{ .{ .peer = Label.init("8.8.8.8:8333"), .time_ms = now }, .{ .peer = Label.init("[2606:4700:4700::1111]:8333"), .time_ms = now }, .{ .peer = Label.init("1.1.1.1:8333"), .time_ms = 1 }, .{ .peer = Label.init("9.9.9.9:8333"), .time_ms = now - 1 } });
     try m.policyLocked(now, true);
-    try std.testing.expectEqual(@as(usize, 1), m.autoCount());
+    try std.testing.expectEqual(@as(usize, 2), m.autoCount());
+    try std.testing.expect((try m.record("1.1.1.1:8333")).automatic);
     try std.testing.expect((try m.record("9.9.9.9:8333")).automatic);
     m.settings.enableIpv6 = true;
     try m.policyLocked(now, true);
@@ -1508,7 +1640,7 @@ test "automatic candidate selection respects blacklist expiry IPv6 target and ex
     try std.testing.expect(!(try m.record("[2606:4700:4700::1111]:8333")).automatic);
     try m.policyLocked(now + 25 * 3600000, true);
     try std.testing.expectEqual(@as(usize, 0), m.autoCount());
-    try std.testing.expect(m.blacklisted("9.9.9.9:8333"));
+    try std.testing.expect(m.blacklisted("1.1.1.1:8333"));
 }
 test "peer mutations roll back failed state commits and export mirrors remain nonauthoritative" {
     var tmp = std.testing.tmpDir(.{});
@@ -1521,17 +1653,17 @@ test "peer mutations roll back failed state commits and export mirrors remain no
     defer m.deinit();
     try m.add("8.8.8.8:8333");
     try std.testing.expect(try m.remove("8.8.8.8:8333"));
-    const primary = m.path;
+    const primary = m.address_path;
     const blocked = try std.fs.path.join(rt.alloc, &.{ path, "no-parent", "state.json" });
     defer rt.alloc.free(blocked);
-    m.path = blocked;
+    m.address_path = blocked;
     const result = m.add("8.8.8.8:8333");
     try std.testing.expect(if (result) |_| false else |_| true);
     try std.testing.expect(m.blacklisted("8.8.8.8:8333") and !(try m.record("8.8.8.8:8333")).fixed);
     const clear = m.clearBlacklist(null);
     try std.testing.expect(if (clear) |_| false else |_| true);
     try std.testing.expect(m.blacklisted("8.8.8.8:8333"));
-    m.path = primary;
+    m.address_path = primary;
     const bad_mirror = try std.fmt.allocPrint(rt.alloc, "{s}.tmp", .{m.mirror});
     defer rt.alloc.free(bad_mirror);
     try rt.mkdir(bad_mirror);
@@ -1561,21 +1693,21 @@ test "peer JSON imports merge idempotently and invalid snapshots fail closed" {
     try m.add("9.9.9.9:8333");
     try std.testing.expect(try m.remove("9.9.9.9:8333"));
     _ = try m.importCounted(&.{"9.9.9.9:8333"});
-    try std.testing.expect(m.blacklisted("9.9.9.9:8333") and !(try m.record("9.9.9.9:8333")).fixed);
+    try std.testing.expect(!m.blacklisted("9.9.9.9:8333") and (try m.record("9.9.9.9:8333")).fixed);
     const bad_import = m.importCounted(&.{ "1.1.1.1:8333", "http://invalid/path" });
     try std.testing.expect(if (bad_import) |_| false else |_| true);
-    try std.testing.expectEqual(@as(usize, 2), m.fixedCount());
+    try std.testing.expectEqual(@as(usize, 3), m.fixedCount());
     try std.testing.expect((try m.record("8.8.8.8:8333")).fixed);
-    var broken = Record{ .peer = Label.init("8.8.8.8:8333"), .fixed = true };
-    broken.peer.len = 257;
+    const invalid_peer: [257]u8 = @splat('a');
+    const broken: AddressRecord = .{ .peer = &invalid_peer, .fixed = true, .automatic = false, .wins = 0, .last_win = 0, .fixed_since = 0, .selected = 0 };
     const bytes = try rt.json(rt.alloc, State{ .settings = .{}, .records = &.{broken}, .blacklist = &.{} });
     defer rt.alloc.free(bytes);
-    try rt.atomicFile(m.path, bytes);
+    try rt.atomicFile(m.address_path, bytes);
     var restored = try Manager.init(&c, &e);
     defer restored.deinit();
     try std.testing.expectError(error.InvalidPeerState, restored.load());
     try std.testing.expectEqual(@as(usize, 0), restored.records.items.len);
-    try rt.atomicFile(m.path, "{\"version\":999}");
+    try rt.atomicFile(m.address_path, "{\"version\":999}");
     try std.testing.expectError(error.InvalidPeerState, restored.load());
     _ = try m.importCounted(&.{"1.1.1.1:8333"});
     try std.testing.expect(!m.blacklisted("8.8.8.8:8333") and (try m.record("8.8.8.8:8333")).fixed and (try m.record("1.1.1.1:8333")).fixed);
@@ -1591,15 +1723,15 @@ test "incremental peer imports enforce the combined limit and roll back failed c
     var m = try Manager.init(&c, &e);
     defer m.deinit();
     try m.add("8.8.8.8:8333");
-    const primary = m.path;
+    const primary = m.address_path;
     const blocked = try std.fs.path.join(rt.alloc, &.{ path, "missing", "state.json" });
     defer rt.alloc.free(blocked);
-    m.path = blocked;
+    m.address_path = blocked;
     const failed = m.importCounted(&.{"1.1.1.1:8333"});
     try std.testing.expect(if (failed) |_| false else |_| true);
     try std.testing.expectEqual(@as(usize, 1), m.fixedCount());
     try std.testing.expect(!m.blacklisted("8.8.8.8:8333"));
-    m.path = primary;
+    m.address_path = primary;
     for (0..127) |i| {
         var text: [64]u8 = undefined;
         const peer = try std.fmt.bufPrint(&text, "127.0.0.1:{d}", .{10000 + i});
@@ -1710,6 +1842,186 @@ test "version one blacklist migrates with unknown reason and keeps peer history"
     try std.testing.expectEqual(@as(u64, 9), restored.records.items[0].wins);
     try std.testing.expect(restored.blacklisted("node.example:8333"));
     try std.testing.expect(try restored.clearBlacklist("node.example:8333"));
+}
+
+test "candidate queue when refilled and restarted selects oldest insertion first" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    const first: p2p.Candidate = .{ .peer = Label.init("9.9.9.9:8333"), .time_ms = 100 };
+    const second: p2p.Candidate = .{ .peer = Label.init("8.8.8.8:8333"), .time_ms = 1 };
+    try std.testing.expectEqual(@as(usize, 2), try m.mergeCandidatesLocked(&.{ first, second }));
+    try std.testing.expectEqual(@as(usize, 1), try m.mergeCandidatesLocked(&.{ .{ .peer = first.peer, .time_ms = 9999 }, .{ .peer = Label.init("1.1.1.1:8333"), .time_ms = 10000 } }));
+    m.dirty = true;
+    try m.saveLocked();
+    var restored = try Manager.init(&c, &e);
+    defer restored.deinit();
+    try restored.load();
+    restored.settings.targetPeers = 1;
+    try restored.fillAutomatic(rt.now(), 0);
+    try std.testing.expectEqualStrings("9.9.9.9:8333", restored.records.items[0].peer.text());
+    try std.testing.expectEqualStrings("8.8.8.8:8333", restored.candidates.items[0].peer.text());
+}
+
+test "candidate persistence when input overlaps states keeps only unique eligible addresses" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    var c = testConfig(path);
+    c.bitcoind.p2p_fast_peer = "8.8.4.4:8333";
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    try m.add("8.8.8.8:8333");
+    (try m.record("1.1.1.1:8333")).automatic = true;
+    try m.blacklistPeer("9.9.9.9:8333", .removed, rt.now());
+    m.dirty = true;
+    try m.saveLocked();
+    try rt.atomicFile(m.path, "[\"8.8.8.8:8333\",\"1.1.1.1:8333\",\"9.9.9.9:8333\",\"8.8.4.4:8333\",\"1.0.0.1:8333\",\"1.0.0.1:08333\",\"[2606:4700:4700::1111]:8333\",\"208.67.222.222:8333\"]");
+    var restored = try Manager.init(&c, &e);
+    defer restored.deinit();
+    try restored.load();
+    try restored.saveLocked();
+    const bytes = try rt.readFileUnbounded(rt.alloc, restored.path);
+    defer rt.alloc.free(bytes);
+    try std.testing.expectEqualStrings("[\"1.0.0.1:8333\",\"208.67.222.222:8333\"]", bytes);
+}
+
+test "candidate refill when count crosses low watermark starts below target times five" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    var c = testConfig(path);
+    c.p2p.enabled = true;
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    for (0..150) |i| {
+        var buf: [64]u8 = undefined;
+        try m.candidates.append(.{ .peer = Label.init(try std.fmt.bufPrint(&buf, "8.8.8.8:{d}", .{10000 + i})), .time_ms = 1 });
+    }
+    m.discovery_refill = false;
+    m.updateRefillStateLocked();
+    try std.testing.expect(!m.discovery_refill);
+    _ = m.removeCandidate("8.8.8.8:10000");
+    try std.testing.expect(m.discovery_refill);
+    _ = try m.mergeCandidatesLocked(&.{.{ .peer = Label.init("1.1.1.1:8333"), .time_ms = 1 }});
+    try std.testing.expect(m.discovery_refill);
+    try m.fillAutomatic(rt.now(), 0);
+    try std.testing.expectEqual(@as(usize, 30), m.autoCount());
+    try std.testing.expectEqualStrings("8.8.8.8:10001", m.records.items[0].peer.text());
+    try std.testing.expectEqualStrings("8.8.8.8:10031", m.candidates.items[0].peer.text());
+}
+
+test "candidate limit when duplicates precede unique entries applies after deduplication" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    const peers = try rt.alloc.alloc([]const u8, 4100);
+    defer rt.alloc.free(peers);
+    @memset(peers, "8.8.8.8:8333");
+    peers[4099] = "1.1.1.1:8333";
+    const bytes = try rt.json(rt.alloc, peers);
+    defer rt.alloc.free(bytes);
+    try rt.atomicFile(m.path, bytes);
+    try m.load();
+    try std.testing.expectEqual(@as(usize, 2), m.candidates.items.len);
+    try std.testing.expectEqualStrings("1.1.1.1:8333", m.candidates.items[1].peer.text());
+    const found = try rt.alloc.alloc(p2p.Candidate, 4100);
+    defer rt.alloc.free(found);
+    for (found, 0..) |*candidate, i| {
+        var buf: [64]u8 = undefined;
+        candidate.* = .{ .peer = Label.init(try std.fmt.bufPrint(&buf, "8.8.4.4:{d}", .{10000 + i})), .time_ms = 1 };
+    }
+    _ = try m.mergeCandidatesLocked(found);
+    try std.testing.expectEqual(@as(usize, 4096), m.candidates.items.len);
+    try std.testing.expect(!m.discovery_refill);
+    try m.saveLocked();
+    var restored = try Manager.init(&c, &e);
+    defer restored.deinit();
+    try restored.load();
+    try std.testing.expectEqual(@as(usize, 4096), restored.candidates.items.len);
+}
+
+test "stale export mirror when authoritative state exists cannot resurrect peers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    try m.add("8.8.8.8:8333");
+    try rt.atomicFile(m.mirror, "[\"1.1.1.1:8333\"]");
+    var restored = try Manager.init(&c, &e);
+    defer restored.deinit();
+    try restored.load();
+    try std.testing.expectEqual(@as(usize, 1), restored.fixedCount());
+    try std.testing.expectEqualStrings("8.8.8.8:8333", restored.records.items[0].peer.text());
+    try restored.saveLocked();
+    const bytes = try rt.readFileUnbounded(rt.alloc, restored.mirror);
+    defer rt.alloc.free(bytes);
+    try std.testing.expectEqualStrings("[\"8.8.8.8:8333\"]", bytes);
+}
+
+test "auxiliary pool failure after state commit retries without reverting membership" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    _ = try m.mergeCandidatesLocked(&.{.{ .peer = Label.init("8.8.8.8:8333"), .time_ms = 1 }});
+    m.dirty = true;
+    try m.saveLocked();
+    const blocked = try std.fmt.allocPrint(rt.alloc, "{s}.tmp", .{m.path});
+    defer rt.alloc.free(blocked);
+    try rt.mkdir(blocked);
+    try m.add("8.8.8.8:8333");
+    try std.testing.expect(m.records.items[0].fixed and m.address_dirty);
+    var restored = try Manager.init(&c, &e);
+    defer restored.deinit();
+    try restored.load();
+    try std.testing.expect(restored.records.items[0].fixed);
+    try std.testing.expectEqual(@as(usize, 0), restored.candidates.items.len);
+    try std.Io.Dir.cwd().deleteDir(rt.io, blocked);
+    try m.saveLocked();
+    try std.testing.expect(!m.address_dirty);
+}
+
+test "candidate only checkpoint when primary unavailable writes pool independently" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+    try m.add("8.8.8.8:8333");
+    const blocked = try std.fmt.allocPrint(rt.alloc, "{s}.tmp", .{m.address_path});
+    defer rt.alloc.free(blocked);
+    try rt.mkdir(blocked);
+    _ = try m.mergeCandidatesLocked(&.{.{ .peer = Label.init("1.1.1.1:8333"), .time_ms = 1 }});
+    try m.saveLocked();
+    const bytes = try rt.readFileUnbounded(rt.alloc, m.path);
+    defer rt.alloc.free(bytes);
+    try std.testing.expectEqualStrings("[\"1.1.1.1:8333\"]", bytes);
 }
 
 test "probe reservations bound concurrency and reject results for a replaced peer" {

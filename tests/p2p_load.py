@@ -23,7 +23,7 @@ def sample(core, work, binary, peers, seconds, overview):
     try:
         pool.manage("peers/import", "POST", [peer.endpoint for peer in peers])
         until(lambda: all(peer.ready.is_set() for peer in peers), description="all flapping peers attempted handshake")
-        files = [work / "data" / name for name in ("p2p-fast-auto.json", "p2p-fast-peers.json")]
+        files = [work / "data" / name for name in ("p2p-fast-addresses.json", "p2p-fast-auto.json", "p2p-fast-peers.json")]
         versions = [{path.stat().st_mtime_ns} for path in files]
         started = time.perf_counter()
 
@@ -55,7 +55,8 @@ def sample(core, work, binary, peers, seconds, overview):
         logs = (work / "pool.log").read_text(encoding="utf-8").splitlines()
         return {
             "page_refresh": percentiles(times), "requests_per_page": 1 if overview else 2,
-            "state_writes_observed": len(versions[0]) - 1, "mirror_writes_observed": len(versions[1]) - 1,
+            "state_writes_observed": len(versions[0]) - 1, "candidate_writes_observed": len(versions[1]) - 1,
+            "mirror_writes_observed": len(versions[2]) - 1,
             "peer_lifecycle_info_lines": sum(bool(re.search(r" INFO p2p fast (?:configured )?peer ", line)) for line in logs),
             "startup_summaries": sum(" INFO p2p manager started " in line for line in logs),
         }
@@ -81,7 +82,7 @@ def run(args):
         final = sample(core, evidence.directory / "final", args.pool, peers, args.seconds, True)
         assert all(peer.connections - count > 2 for peer, count in zip(peers, before))
         assert final["peer_lifecycle_info_lines"] == 0 and final["startup_summaries"] == 1
-        assert final["state_writes_observed"] == final["mirror_writes_observed"] == 0
+        assert final["state_writes_observed"] == final["candidate_writes_observed"] == final["mirror_writes_observed"] == 0
         evidence.check("single_route_refresh_quiet_info_and_no_idle_state_writes_during_reconnects", final)
         return evidence.finish()
     except BaseException as error:

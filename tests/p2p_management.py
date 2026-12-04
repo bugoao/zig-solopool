@@ -28,7 +28,6 @@ def run(args):
         configured = f"127.0.0.1:{core.p2p_port}"
         config["bitcoind"]["p2p_fast_peer"] = configured
         pool = Pool(args.pool, evidence.directory / "pool", config, duration=90, console_control=True)
-        until(lambda: pool.manage("auto")["candidatePeers"] == 2, description="full getaddr after self announcement")
         until(lambda: sum(p["isAuto"] and p["isActive"] for p in pool.manage("peers")) == 2,
               description="both learned candidates connected")
         assert seed.getaddr_count >= 1
@@ -53,13 +52,13 @@ def run(args):
         pool.manage("peers?peer=" + second.endpoint, "DELETE")
         assert pool.manage("auto")["blacklistedPeers"] == 1
         pool.manage("peers/import", "POST", [second.endpoint])
-        assert pool.manage("peers/export") == [first.endpoint]
-        assert pool.manage("auto")["blacklistedPeers"] == 1
+        assert set(pool.manage("peers/export")) == set(exported)
+        assert pool.manage("auto")["blacklistedPeers"] == 0
         pool.manage("peers", "POST", {"peer": second.endpoint})
         assert pool.manage("auto")["blacklistedPeers"] == 0
         rejects(lambda: pool.manage("peers/import", "POST", ["localhost:18444", "http://invalid/path"]))
         assert set(pool.manage("peers/export")) == set(exported)
-        evidence.check("import_skips_blacklist_manual_add_restores_and_malformed_batch_is_atomic")
+        evidence.check("import_restores_blocked_peer_and_malformed_batch_is_atomic")
 
         def probed_peers():
             rows = pool.manage("peers")
@@ -74,10 +73,10 @@ def run(args):
         evidence.check("automatic_and_manual_five_probe_minimum_updates_metrics_without_fake_reconnects_or_ranks")
 
         overview = pool.manage("overview")
-        assert len(overview["peers"]) == 3 and overview["auto"]["candidatePeers"] == 2
-        assert "activity" in overview and overview["auto"]["discovery"]["candidatesAdded"] == 2
+        assert len(overview["peers"]) == 3 and overview["auto"]["candidatePeers"] == 0
+        assert "activity" in overview and overview["auto"]["discovery"]["completedMs"] > 0
         page = pool.manage("auto/candidates?q=127.0.0.1&offset=1&limit=1")
-        assert page["total"] == 2 and len(page["items"]) == 1 and page["items"][0]["state"] == "fixed"
+        assert page["total"] == 0 and page["items"] == []
         rejects(lambda: pool.manage("auto/candidates?limit=101"))
         pool.manage("peers", "POST", {"peer": first.endpoint})
         assert next(p for p in pool.manage("peers") if p["peer"] == first.endpoint)["fixedSinceMs"] == fixed["fixedSinceMs"]
@@ -86,8 +85,9 @@ def run(args):
         assert page["total"] == 1 and page["items"][0]["peer"] == second.endpoint
         assert page["items"][0]["reason"] == "removed" and page["items"][0]["blockedMs"] > 0
         assert pool.manage("peers/import?summary=1", "POST", [first.endpoint, first.endpoint, second.endpoint]) == {
-            "added": 0, "skippedDuplicate": 1, "skippedExisting": 1, "skippedBlocked": 1,
+            "added": 1, "skippedDuplicate": 1, "skippedExisting": 1, "skippedBlocked": 0,
         }
+        pool.manage("peers", "DELETE", {"peer": second.endpoint})
         rejects(lambda: pool.manage("auto/blacklist?peer=", "DELETE"))
         assert pool.manage("auto/blacklist")["total"] == 1
         assert pool.manage("auto/blacklist?peer=" + second.endpoint, "DELETE")["removed"]

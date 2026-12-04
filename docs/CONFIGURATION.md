@@ -119,7 +119,7 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `GET auto/candidates`、`GET auto/blacklist` | 搜索和分页，返回 `items`、`total`。参数为 `q`、`offset`、`limit`，默认每页 50 条，上限 100 条 |
 | `POST auto/discovery` | 请求发现并返回 202 和扫描状态，自动发现关闭时返回 409 |
 | `DELETE auto/blacklist?peer=地址` | 解除单条并返回 `removed`。省略查询参数时清空并返回自动发现状态 |
-| `POST peers/import?summary=1` | 返回 `added`、`skippedDuplicate`、`skippedExisting` 和 `skippedBlocked`。默认响应为节点数组 |
+| `POST peers/import?summary=1` | 返回 `added`、`skippedDuplicate`、`skippedExisting` 和 `skippedBlocked`。导入黑名单地址会解除屏蔽，`skippedBlocked` 保留为 0。默认响应为节点数组 |
 
 ## P2P 策略
 
@@ -166,7 +166,18 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `max_pending_blocks` | `256` | 待提交区块预算 |
 | `stats_interval_secs` | `30` | 统计采样与保存间隔 |
 
-服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。升级时自动读取 v1/v2 节点状态及旧固定列表镜像，随后写为 v3；旧状态中的候选会迁移到地址缓存。已存在的黑名单保留地址，原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
+服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。升级时自动读取 v1/v2/v3 节点状态及旧固定列表镜像，随后写为 v4；旧候选缓存会清空并重新发现。黑名单持久化只保留地址，重启后原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
+
+### 轻量持久化文件职责
+
+- `stats.json` v2：汇总统计、最近 24 小时算力曲线（最多 2880 点）、最佳 share 和最近 4096 个区块；区块使用字符串保存 hash、UA、en1 和结果。兼容 v1，worker 会话和最近 share 列表只保存在内存中。
+- `p2p-fast-addresses.json` v4：节点设置、固定/自动节点的必要状态和快速区块历史、黑名单地址。这是节点成员关系的权威状态。
+- `p2p-fast-auto.json`：待选择候选的地址字符串数组。数组顺序表示本机首次发现入池顺序，队首先取；重复发现不改变位置，重启保持顺序。与已知状态、黑名单和配置节点去重，关闭 IPv6 时过滤 IPv6 候选。
+- `p2p-fast-peers.json`：固定节点导出镜像；有效状态存在时不从镜像合并旧数据，镜像可从状态重建。
+
+候选数严格低于自动目标的 5 倍时开始补充，持续至 4096；默认目标 30，低于 150 时补充。补充只追加到队尾，不会让剩余旧候选一直用不到。手动发现结束后恢复正常水位判断。
+
+各文件仅在自身内容变化时写入。状态提交后，候选池或固定列表镜像写入失败会告警并重试，不撤销已提交的操作；启动时再次过滤跨文件重复。正常停止会尝试保存剩余变更。
 
 ## 配置转换
 

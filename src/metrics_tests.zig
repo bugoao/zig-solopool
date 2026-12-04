@@ -112,7 +112,31 @@ test "legacy metrics snapshots load with empty best share buckets" {
     }
 }
 
-test "more than 4096 active workers can authorize and restore their statistics" {
+test "metrics persistence prunes chart points older than one day" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "old-chart.json" });
+    defer rt.alloc.free(path);
+    const now = rt.now();
+    const points = [_]metrics.Point{
+        .{ .time = now - 25 * 60 * 60 * 1000, .hashrate = 1, .workers = 1 },
+        .{ .time = now - 60 * 60 * 1000, .hashrate = 2, .workers = 2 },
+        .{ .time = now, .hashrate = 3, .workers = 3 },
+    };
+    const best: [48]metrics.BestShareBucket = @splat(.{});
+    const old = try rt.json(rt.alloc, .{ .version = 2, .totals = metrics.Totals{}, .chart = points, .best_share = best, .best_share_agent = "" });
+    defer rt.alloc.free(old);
+    try rt.atomicFile(path, old);
+    var restored = metrics.Metrics.init();
+    defer restored.deinit();
+    try restored.load(path);
+    try std.testing.expectEqual(@as(usize, 2), restored.points.items.len);
+    try std.testing.expectEqual(now - 60 * 60 * 1000, restored.points.items[0].time);
+}
+
+test "stats persistence keeps totals and charts without session details" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var stats = metrics.Metrics.init();
@@ -138,7 +162,7 @@ test "more than 4096 active workers can authorize and restore their statistics" 
     var restored = metrics.Metrics.init();
     defer restored.deinit();
     try restored.load(path);
-    try std.testing.expectEqual(@as(u32, 5001), restored.workers_map.count());
+    try std.testing.expectEqual(@as(usize, 0), restored.workers_map.count());
     try std.testing.expectEqual(@as(usize, 0), restored.stats().connections);
     const share_points = try restored.bestShareChart(rt.alloc);
     defer rt.alloc.free(share_points);
@@ -148,6 +172,65 @@ test "more than 4096 active workers can authorize and restore their statistics" 
     for (share_points[1..], 1..) |point, index| {
         try std.testing.expect(point.time > share_points[index - 1].time);
     }
-    try stats.connect(5003, "worker", "Miner/1.0", "0000138b", 32);
-    try std.testing.expectEqual(@as(usize, 5002), stats.stats().connections);
+    const saved_bytes = try rt.readFile(rt.alloc, path, 1024 * 1024);
+    defer rt.alloc.free(saved_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, saved_bytes, "\"workers\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_bytes, "\"blocks\"") != null);
+}
+
+test "block history when restarted preserves public fields and counts retries once" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blocks.json" });
+    defer rt.alloc.free(path);
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    const identity: metrics.Identity = .{ .agent = metrics.Label.init("Miner/1.0"), .ex1 = metrics.Label.init("00000001") };
+    stats.block(@splat(7), 100, identity, "queued", false);
+    stats.block(@splat(8), 101, identity, "accepted", true);
+    try stats.save(path);
+    const bytes = try rt.readFile(rt.alloc, path, 1024 * 1024);
+    defer rt.alloc.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"data\"") == null);
+    try std.testing.expect(bytes.len < 4096);
+    var restored = metrics.Metrics.init();
+    defer restored.deinit();
+    try restored.load(path);
+    var arena = std.heap.ArenaAllocator.init(rt.alloc);
+    defer arena.deinit();
+    const before = try stats.blocks(arena.allocator());
+    const after = try restored.blocks(arena.allocator());
+    try std.testing.expectEqualStrings(try rt.json(arena.allocator(), before), try rt.json(arena.allocator(), after));
+    restored.block(@splat(7), 100, .{}, "accepted", true);
+    restored.block(@splat(7), 100, .{}, "accepted", true);
+    try std.testing.expectEqual(@as(u64, 2), restored.stats().totals.blocks_found);
+    try std.testing.expectEqual(@as(u64, 2), restored.stats().totals.blocks_accepted);
+}
+
+test "block persistence when snapshot is invalid rejects before changing totals" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "invalid.json" });
+    defer rt.alloc.free(path);
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    stats.block(@splat(1), 1, .{}, "accepted", true);
+    try stats.save(path);
+    const bytes = try rt.readFileUnbounded(rt.alloc, path);
+    defer rt.alloc.free(bytes);
+    var root = try rt.parse(rt.alloc, bytes);
+    defer root.deinit();
+    root.value.object.getPtr("blocks").?.array.items[0].object.getPtr("hash").?.* = .{ .string = "../invalid" };
+    const invalid = try rt.json(rt.alloc, root.value);
+    defer rt.alloc.free(invalid);
+    try rt.atomicFile(path, invalid);
+    var restored = metrics.Metrics.init();
+    defer restored.deinit();
+    try std.testing.expectError(error.InvalidStatsSnapshot, restored.load(path));
+    try std.testing.expectEqual(@as(u64, 0), restored.stats().totals.blocks_found);
+    try std.testing.expectEqual(@as(usize, 0), restored.blocks_list.items.len);
 }

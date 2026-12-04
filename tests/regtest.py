@@ -538,7 +538,7 @@ def run(args):
             assert restored["totals"]["blocks_accepted"] == saved["totals"]["blocks_accepted"] + 1
             assert restored["totals"]["blocks_found"] == saved["totals"]["blocks_found"]
             assert restored["connections"] == 0 and public("/api/info/chart")
-            assert public("/api/workers?all=1") and all(not w["active"] for w in public("/api/workers?all=1"))
+            assert public("/api/workers?all=1") == []
             assert_public_identity(public("/api/info"), payout, miner.name)
             recovered_blocks = public("/api/blocks")
             assert_public_identity(recovered_blocks, payout, miner.name)

@@ -34,11 +34,11 @@ def invalid_snapshots(args, core, evidence, original):
     config["p2p"].update(regtest_discovery=True, discovery_seeds=["127.0.0.1:1"])
     path = work / "config.local.json"
     path.write_text(json.dumps(config))
-    state_path = work / "p2p-fast-auto.json"
+    state_path = work / "p2p-fast-addresses.json"
     for name in ("version", "label_length", "duplicate_record"):
         broken = json.loads(original)
         if name == "version": broken["version"] = 999
-        elif name == "label_length": broken["records"][0]["peer"]["len"] = 257
+        elif name == "label_length": broken["records"][0]["peer"] = "x" * 257
         else: broken["records"].append(broken["records"][0])
         state_path.write_text(json.dumps(broken))
         result = subprocess.run([str(args.pool.resolve()), "--config", str(path), "--run-for", "3"], capture_output=True, timeout=15)
@@ -48,9 +48,9 @@ def invalid_snapshots(args, core, evidence, original):
         evidence.check("persisted_" + name + "_fails_closed")
 
     state_path.write_text(original)
-    address_path = work / "p2p-fast-addresses.json"
+    address_path = work / "p2p-fast-auto.json"
     for name in ("candidate_scope", "candidate_limit"):
-        candidates = [{"peer": "8.8.8.8:18444", "time_ms": int(time.time() * 1000)}]
+        candidates = ["8.8.8.8:18444"]
         if name == "candidate_limit": candidates *= 4097
         address_path.write_text(json.dumps(candidates))
         result = subprocess.run([str(args.pool.resolve()), "--config", str(path), "--run-for", "3"], capture_output=True, timeout=15)
@@ -168,10 +168,11 @@ def run(args):
             config["bitcoind"]["p2p_fast_peer"] = f"127.0.0.1:{core.p2p_port}"
             work = evidence.directory / ("policy-addrv2" if v2 else "policy-addr")
             pool = Pool(args.pool, work, config, duration=180, console_control=True)
-            until(lambda: pool.manage("auto")["candidatePeers"] == 2, description="deduplicated scoped discovery")
+            until(lambda: pool.manage("auto")["discovery"]["completedMs"] > 0, description="deduplicated scoped discovery")
             until(lambda: any(p["peer"] == peer.endpoint and p["isAuto"] and p["isActive"] for p in pool.manage("peers")), description="automatic candidate")
             assert not any(p["peer"].startswith("[::1]") for p in pool.manage("peers"))
             pool.manage("auto", "PUT", {"enableIpv6": True})
+            pool.manage("auto/discovery", "POST")
             until(lambda: any(p["peer"].startswith("[::1]") and p["isAuto"] and p["isActive"] for p in pool.manage("peers")), description="IPv6 opt-in auto connection")
             evidence.check(("addrv2" if v2 else "addr") + "_dedup_scope_services_age_ipv6_toggle")
 
@@ -188,7 +189,7 @@ def run(args):
             assert pool.manage("peers/export").count(peer.endpoint) == 1
             rejects(lambda: pool.manage("peers/import", "POST", [f"127.0.0.1:{10000 + i}" for i in range(129)]))
             assert pool.manage("peers/export") == fixed_before
-            temp = work / "data/p2p-fast-auto.json.tmp"
+            temp = work / "data/p2p-fast-addresses.json.tmp"
             temp.mkdir()
             try:
                 rejects(lambda: pool.manage("peers", "DELETE", {"peer": peer.endpoint}))
@@ -199,7 +200,7 @@ def run(args):
             pool.stop(); pool.close(); pool = None
             core.drain_longpolls()
 
-            state_path = work / "data/p2p-fast-auto.json"
+            state_path = work / "data/p2p-fast-addresses.json"
             state = json.loads(state_path.read_text())
             old = int(time.time() * 1000) - 2 * 3600000
             for record in state["records"]:
@@ -214,6 +215,7 @@ def run(args):
             assert len(pool.manage("peers")) == 1
             pool.manage("auto/blacklist", "DELETE")
             pool.manage("auto", "PUT", {"enabled": True})
+            pool.manage("auto/discovery", "POST")
             until(lambda: sum(p["isAuto"] for p in pool.manage("peers")) == 2, description="blacklist cleared and candidates reselected")
             evidence.check(("addrv2" if v2 else "addr") + "_restart_expiry_blacklist_exhaustion_disable_and_reselection", {"aging": "offline persisted timestamps; real policy clock"})
             pool.stop(); pool.close(); pool = None

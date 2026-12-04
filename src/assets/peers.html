@@ -288,8 +288,7 @@
       // Keep change handling for keyboard and programmatic select updates.
       for (const field of ["sort", "source", "peer-state"]) $(field).onchange = renderPeers;
 
-      const candidateStates = { eligible: "可选择", configured: "配置节点", fixed: "固定节点", automatic: "自动节点", blocked: "在黑名单中", ipv6_disabled: "自动 IPv6 已关闭", expired: "地址已过期" };
-      const blockReasons = { unknown: "旧记录", removed: "手动删除", retry_expired: "重试超时", fixed_inactive: "固定节点无快速记录", auto_inactive: "自动节点无快速记录" };
+      const candidateStates = { eligible: "可选择", configured: "配置节点", fixed: "固定节点", automatic: "自动节点", blocked: "在黑名单中", ipv6_disabled: "自动 IPv6 已关闭" };
       async function refreshList(name) {
         if (expired || document.hidden || !$(name + "-panel").open) return;
         const page = pages[name], requestId = ++page.requestId;
@@ -307,7 +306,7 @@
             const li = document.createElement("li"), label = document.createElement("span"), detail = document.createElement("span");
             label.className = "mono"; label.textContent = row.peer;
             detail.className = "sub";
-            detail.textContent = name === "candidates" ? `${candidateStates[row.state]} · ${time(row.lastSeenMs)}` : `${blockReasons[row.reason]} · ${time(row.blockedMs)}`;
+            detail.textContent = name === "candidates" ? candidateStates[row.state] : "已屏蔽";
             label.append(detail);
             li.append(label);
             if (name === "blacklist") {
@@ -345,7 +344,7 @@
         $("candidates").textContent = auto.candidatePeers;
         $("blacklist").textContent = auto.blacklistedPeers;
         const scan = auto.discovery;
-        const description = { idle: "等待下一轮发现", queued: "已加入发现队列", running: "正在发现节点", disabled: auto.available ? "自动发现已关闭" : "当前网络未启用自动发现" };
+        const description = { idle: "等待候选池低水位", queued: "等待发现轮次", running: "正在发现节点", paused: "候选池已满，暂停发现", disabled: auto.available ? "自动发现已关闭" : "当前网络未启用自动发现" };
         $("availability").textContent = [description[scan.state], scan.completedMs ? `上次完成 ${time(scan.completedMs)}` : "", scan.completedMs && !scan.lastError ? `新增 ${scan.candidatesAdded} 个候选` : "", auto.lastError].filter(Boolean).join(" · ");
         $("discover").disabled = ["disabled", "running", "queued"].includes(scan.state);
         $("clear").disabled = auto.blacklistedPeers === 0;

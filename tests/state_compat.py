@@ -34,11 +34,18 @@ def run(args):
 
         path = directory / "data/stats.json"
         saved = json.loads(path.read_text(encoding="utf-8"))
-        assert saved["version"] == 1 and saved["totals"]["blocks_accepted"] == 0
-        label = private_name.encode()
-        for block in saved["blocks"]:
-            block.pop("identity", None)
-            block["worker"] = {"data": list(label) + [0] * (256 - len(label)), "len": len(label)}
+        assert saved["version"] == 2 and saved["totals"]["blocks_accepted"] == 0
+        # Convert the compact snapshot into an actual version-1 fixture.
+        saved["version"] = 1
+        saved["workers"] = []
+        def legacy_label(text):
+            encoded = text.encode()
+            return {"data": list(encoded) + [0] * (256 - len(encoded)), "len": len(encoded)}
+
+        saved["blocks"] = [dict(hash=list(bytes.fromhex(block["hash"])[::-1]), height=block["height"],
+                                time=block["timestampMs"], result=legacy_label(block["result"]),
+                                accepted=block["accepted"], worker=legacy_label(private_name))
+                           for block in saved["blocks"]]
         path.write_text(json.dumps(saved), encoding="utf-8")
         candidate = json.loads(pending.read_text(encoding="utf-8"))
         candidate.pop("identity", None)

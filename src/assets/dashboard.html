@@ -579,8 +579,8 @@
               <g id="best-share-bars" fill="#35a85b"></g>
             </svg>
           </div>
-          <div class="axisticks">
-            <span id="best-share-start">—</span><span>最近 24 小时</span><span id="best-share-end">—</span>
+          <div class="axisticks" style="justify-content: center">
+            <span>最近 24 小时</span>
           </div>
         </section>
         <section class="card" aria-labelledby="p2p-title">
@@ -861,12 +861,6 @@
           bar.append(title);
           bars.append(bar);
         });
-        if (points.length) {
-          const first = points[0].time,
-            last = points.at(-1).time;
-          text("best-share-start", new Date(first).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }));
-          text("best-share-end", new Date(last + 30 * 60 * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }));
-        }
       }
       const chartResizeObserver = new ResizeObserver(() => {
         chart(trendPoints);

@@ -41,9 +41,13 @@ pub const BestSharePoint = struct { time: i64, difficulty: f64 };
 pub const WorkerDto = struct { userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
 pub const ShareDto = struct { userAgent: []const u8, extranonce1: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
 pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
-const SavedWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
-const Saved = struct { version: u32 = 1, totals: Totals, workers: []const SavedWorker, blocks: []const Block, chart: []const Point, best_share: [48]BestShareBucket = @splat(.{}), best_share_agent: []const u8 = "" };
+const LegacyWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
+const LegacySaved = struct { version: u32, totals: Totals, workers: []const LegacyWorker, blocks: []const Block, chart: []const Point, best_share: [48]BestShareBucket = @splat(.{}), best_share_agent: []const u8 = "" };
+const SavedBlock = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
+const Saved = struct { version: u32 = 2, totals: Totals, blocks: []const SavedBlock = &.{}, chart: []const Point, best_share: [48]BestShareBucket, best_share_agent: []const u8 };
 const best_share_interval_ms: i64 = 30 * 60 * 1000;
+const chart_retention_ms: i64 = 24 * 60 * 60 * 1000;
+const max_chart_points: usize = 2880;
 pub const Metrics = struct {
     mutex: rt.Mutex = .{},
     workers_map: std.AutoHashMap(u64, Worker),
@@ -234,8 +238,20 @@ pub const Metrics = struct {
         const s = m.stats();
         m.mutex.lock();
         defer m.mutex.unlock();
-        if (m.points.items.len >= 2880) _ = m.points.orderedRemove(0);
-        m.points.append(.{ .time = rt.now(), .hashrate = s.hashrate, .workers = s.connections }) catch {};
+        const now = rt.now();
+        m.pruneChartLocked(now);
+        if (m.points.items.len >= max_chart_points) _ = m.points.orderedRemove(0);
+        m.points.append(.{ .time = now, .hashrate = s.hashrate, .workers = s.connections }) catch {};
+    }
+    fn pruneChartLocked(m: *Metrics, now: i64) void {
+        const oldest = now - chart_retention_ms;
+        var retained: usize = 0;
+        for (m.points.items) |point| if (point.time >= oldest and point.time <= now) {
+            m.points.items[retained] = point;
+            retained += 1;
+        };
+        m.points.shrinkRetainingCapacity(retained);
+        while (m.points.items.len > max_chart_points) _ = m.points.orderedRemove(0);
     }
     pub fn chart(m: *Metrics, a: std.mem.Allocator) ![]Point {
         m.mutex.lock();
@@ -283,15 +299,13 @@ pub const Metrics = struct {
         m.mutex.lock();
         const saved = blk: {
             defer m.mutex.unlock();
-            const workers_out = try a.alloc(SavedWorker, m.workers_map.count());
-            var it = m.workers_map.valueIterator();
-            var i: usize = 0;
-            while (it.next()) |w| : (i += 1) {
-                workers_out[i] = .{ .id = w.id, .name = try a.dupe(u8, w.name.text()), .agent = try a.dupe(u8, w.agent.text()), .ex1 = try a.dupe(u8, w.ex1.text()), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff };
-            }
-            break :blk Saved{ .totals = m.total, .workers = workers_out, .blocks = try a.dupe(Block, m.blocks_list.items), .chart = try a.dupe(Point, m.points.items), .best_share = m.best_share_buckets, .best_share_agent = try a.dupe(u8, m.best_share_agent.text()) };
+            m.pruneChartLocked(rt.now());
+            const blocks_out = try a.alloc(SavedBlock, m.blocks_list.items.len);
+            for (m.blocks_list.items, blocks_out) |*entry, *saved_block| saved_block.* = .{ .hash = try btc.display(a, entry.hash), .height = entry.height, .userAgent = try a.dupe(u8, entry.identity.agent.text()), .extranonce1 = try a.dupe(u8, entry.identity.ex1.text()), .timestampMs = entry.time, .result = try a.dupe(u8, entry.result.text()), .accepted = entry.accepted };
+            break :blk Saved{ .totals = m.total, .blocks = blocks_out, .chart = try a.dupe(Point, m.points.items), .best_share = m.best_share_buckets, .best_share_agent = try a.dupe(u8, m.best_share_agent.text()) };
         };
-        try rt.atomicFile(path, try rt.json(a, saved));
+        const bytes = try rt.json(a, saved);
+        try rt.atomicFile(path, bytes);
     }
     pub fn load(m: *Metrics, path: []const u8) !void {
         const bytes = rt.readFile(rt.alloc, path, 32 * 1024 * 1024) catch |e| {
@@ -299,17 +313,44 @@ pub const Metrics = struct {
             return e;
         };
         defer rt.alloc.free(bytes);
-        var saved = try std.json.parseFromSlice(Saved, rt.alloc, bytes, .{ .allocate = .alloc_always });
-        defer saved.deinit();
-        if (saved.value.version != 1 or saved.value.blocks.len > 4096 or saved.value.chart.len > 2880) return error.InvalidStatsSnapshot;
-        m.total = saved.value.totals;
-        m.best_share_buckets = saved.value.best_share;
-        m.best_share_agent = Label.init(saved.value.best_share_agent);
-        for (saved.value.workers) |w| {
-            try m.workers_map.put(w.id, .{ .id = w.id, .name = Label.init(w.name), .agent = Label.init(w.agent), .ex1 = Label.init(w.ex1), .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff, .active = false });
-        }
-        try m.blocks_list.appendSlice(saved.value.blocks);
-        try m.points.appendSlice(saved.value.chart);
+        const versioned = try std.json.parseFromSlice(struct { version: u32 }, rt.alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+        defer versioned.deinit();
+        const now = rt.now();
+        const oldest = now - chart_retention_ms;
+        if (versioned.value.version == 1) {
+            var legacy = try std.json.parseFromSlice(LegacySaved, rt.alloc, bytes, .{ .allocate = .alloc_always });
+            defer legacy.deinit();
+            if (legacy.value.blocks.len > 4096 or legacy.value.chart.len > max_chart_points) return error.InvalidStatsSnapshot;
+            try m.blocks_list.ensureUnusedCapacity(legacy.value.blocks.len);
+            try m.points.ensureUnusedCapacity(legacy.value.chart.len);
+            m.total = legacy.value.totals;
+            m.best_share_buckets = legacy.value.best_share;
+            m.best_share_agent = Label.init(legacy.value.best_share_agent);
+            for (legacy.value.blocks) |entry| {
+                var restored = entry;
+                restored.worker = .{};
+                m.blocks_list.appendAssumeCapacity(restored);
+            }
+            for (legacy.value.chart) |point| if (point.time >= oldest and point.time <= now) try m.points.append(point);
+        } else if (versioned.value.version == 2) {
+            var saved = try std.json.parseFromSlice(Saved, rt.alloc, bytes, .{ .allocate = .alloc_always });
+            defer saved.deinit();
+            if (saved.value.blocks.len > 4096 or saved.value.chart.len > max_chart_points) return error.InvalidStatsSnapshot;
+            var blocks_in = rt.List(Block).init(rt.alloc);
+            defer blocks_in.deinit();
+            for (saved.value.blocks) |entry| {
+                if (entry.userAgent.len > 256 or entry.extranonce1.len > 256 or entry.result.len > 256 or entry.timestampMs < 0) return error.InvalidStatsSnapshot;
+                try blocks_in.append(.{ .hash = btc.hashFromDisplay(entry.hash) catch return error.InvalidStatsSnapshot, .height = entry.height, .identity = .{ .agent = Label.init(entry.userAgent), .ex1 = Label.init(entry.extranonce1) }, .time = entry.timestampMs, .result = Label.init(entry.result), .accepted = entry.accepted });
+            }
+            try m.blocks_list.ensureUnusedCapacity(blocks_in.items.len);
+            try m.points.ensureUnusedCapacity(saved.value.chart.len);
+            m.total = saved.value.totals;
+            m.best_share_buckets = saved.value.best_share;
+            m.best_share_agent = Label.init(saved.value.best_share_agent);
+            m.blocks_list.appendSliceAssumeCapacity(blocks_in.items);
+            for (saved.value.chart) |point| if (point.time >= oldest and point.time <= now) try m.points.append(point);
+        } else return error.InvalidStatsSnapshot;
+        m.pruneChartLocked(now);
     }
 };
 

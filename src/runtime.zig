@@ -197,8 +197,40 @@ pub fn connectBounded(host: []const u8, port: u16, ms: i64) !Stream {
 }
 fn connectOne(host: []const u8, port: u16) anyerror!Stream {
     const options: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream, .protocol = .tcp };
-    if (std.Io.net.IpAddress.parse(host, port)) |address| return address.connect(io, options) else |_| {}
+    if (std.Io.net.IpAddress.parse(host, port)) |address| {
+        if (@import("builtin").os.tag == .windows and address == .ip6) return connectIpv6Windows(address);
+        return address.connect(io, options);
+    } else |_| {}
     return (try hostName(host)).connect(io, port, options);
+}
+fn connectIpv6Windows(address: std.Io.net.IpAddress) !Stream {
+    const w = std.os.windows;
+    const threaded = std.Io.Threaded;
+    const local: std.Io.net.IpAddress = .{ .ip6 = .unspecified(0) };
+    const socket = try local.bind(io, .{ .mode = .stream, .protocol = .tcp });
+    errdefer socket.close(io);
+    // Zig 0.17.1's Windows connector maps a firewall/TUN rejection to Unexpected.
+    // Keep the native AFD connection cancellable and expose the actual error.
+    const Storage = extern struct { reserved: [3]usize = @splat(0), address: threaded.PosixAddress };
+    var storage: Storage = .{ .address = undefined };
+    const addr_len = threaded.addressToPosix(&address, &storage.address);
+    const result = (try io.operate(.{ .device_io_control = .{
+        .file = .{ .handle = socket.handle, .flags = .{ .nonblocking = true } },
+        .code = w.IOCTL.AFD.CONNECT,
+        .in = @as([]const u8, @ptrCast(&storage))[0 .. @offsetOf(Storage, "address") + addr_len],
+    } })).device_io_control;
+    switch (result.u.Status) {
+        .SUCCESS => return .{ .socket = socket },
+        .ACCESS_DENIED => return error.AccessDenied,
+        .CONNECTION_REFUSED => return error.ConnectionRefused,
+        .NETWORK_UNREACHABLE => return error.NetworkUnreachable,
+        .HOST_UNREACHABLE => return error.HostUnreachable,
+        .CONNECTION_RESET => return error.ConnectionResetByPeer,
+        .TIMEOUT, .IO_TIMEOUT => return error.Timeout,
+        .INSUFFICIENT_RESOURCES => return error.SystemResources,
+        .CANCELLED => return error.Canceled,
+        else => |status| return w.unexpectedStatus(status),
+    }
 }
 pub fn read(s: Stream, dest: []u8, ms: i64) !usize {
     if (@import("builtin").os.tag == .windows) return readWindows(s, dest, ms);
@@ -247,6 +279,46 @@ test "connect supports a loopback stream endpoint" {
     try tcpNoDelay(stream);
     const accepted = try listener.accept(io);
     defer close(accepted);
+}
+
+test "IPv6 bounded connection when loopback listener exists exchanges bytes" {
+    io = std.testing.io;
+    const address = try std.Io.net.IpAddress.parse("::1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const stream = connectBounded("::1", listener.socket.address.getPort(), 1000) catch |err| {
+        if (err == error.AccessDenied) {
+            std.debug.print("IPv6 loopback blocked by the host firewall/TUN policy (AccessDenied)\n", .{});
+            return error.SkipZigTest;
+        }
+        return err;
+    };
+    defer close(stream);
+    const accepted = try listener.accept(io);
+    defer close(accepted);
+    try write(stream, "ping", 1000);
+    var bytes: [4]u8 = undefined;
+    try readAll(accepted, &bytes, 1000);
+    try std.testing.expectEqualStrings("ping", &bytes);
+    try write(accepted, "pong", 1000);
+    try readAll(stream, &bytes, 1000);
+    try std.testing.expectEqualStrings("pong", &bytes);
+}
+
+fn deniedWindowsConnect(_: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+    if (operation == .device_io_control and operation.device_io_control.code == std.os.windows.IOCTL.AFD.CONNECT) {
+        return .{ .device_io_control = .{ .u = .{ .Status = .ACCESS_DENIED }, .Information = 0 } };
+    }
+    return std.testing.io.vtable.operate(std.testing.io.userdata, operation);
+}
+
+test "IPv6 connect denied by Windows reports AccessDenied instead of Unexpected" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var table = std.testing.io.vtable.*;
+    table.operate = deniedWindowsConnect;
+    io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    defer io = std.testing.io;
+    try std.testing.expectError(error.AccessDenied, connectBounded("::1", 1, 1000));
 }
 /// Zig 0.17 Threaded does not implement concurrent net_read/net_write batches on
 /// Windows. Cancel the synchronous operation and join it before reusing buffers.

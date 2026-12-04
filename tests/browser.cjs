@@ -40,6 +40,8 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
     await page.evaluate((points) => bestShareChart(points), bestShareFixture);
     const hasExponentLabels = await page.locator("#best-share-axis text").allTextContents();
     assert.deepEqual(hasExponentLabels.slice(1), ["10K", "100K", "1M", "10M", "100M"]);
+    assert.equal(await page.locator("#best-share-start, #best-share-end").count(), 0);
+    assert.equal(await page.locator(".best-share-chart + .axisticks").innerText(), "最近 24 小时");
     await page.evaluate(async () => bestShareChart(await api("/api/info/best-share-chart")));
     const desktopSvgSizes = await page.evaluate(() => ["#hashrate-chart", "#best-share-svg"].map((selector) => {
       const svg = document.querySelector(selector);
