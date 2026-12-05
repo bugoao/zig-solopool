@@ -591,7 +591,7 @@
           <ol class="peer-events" id="p2p-events" aria-label="最近收到的区块播报"></ol>
           <div class="hint" id="p2p-empty" role="status">等待新区块播报</div>
           <div class="peer-footer">
-            <span class="hint">按首次接收时间排列 · 每 3 秒更新</span>
+            <span class="hint">按首次接收时间排列 · 每 10 秒更新</span>
             <a class="manage-link" id="management-link" href="/p2p-fast-peers" hidden>管理 P2P 节点 →</a>
             <span class="hint" id="management-disabled" hidden>管理入口未启用</span>
           </div>
@@ -1095,8 +1095,8 @@
       }
       refresh();
       refreshPeers();
-      setInterval(refresh, 3000);
-      setInterval(refreshPeers, 3000);
+      setInterval(refresh, 10000);
+      setInterval(refreshPeers, 10000);
     </script>
   </body>
 </html>

@@ -220,7 +220,6 @@ pub const Manager = struct {
     fn blacklistPeer(m: *Manager, text: []const u8, reason: BlockReason, now: i64) !void {
         if (m.blacklisted(text)) return;
         _ = m.removeCandidate(text);
-        if (m.blacklist.items.len >= max_candidates) _ = m.blacklist.orderedRemove(0);
         try m.blacklist.append(.{ .peer = Label.init(text), .reason = reason, .blockedMs = now });
     }
     fn unblacklist(m: *Manager, text: []const u8) void {
@@ -385,7 +384,7 @@ pub const Manager = struct {
         if (!had_v4_state) m.dirty = true;
     }
     fn loadStateV4(m: *Manager, state: State) !void {
-        if (state.records.len > 257 or state.blacklist.len > max_candidates) return error.InvalidPeerState;
+        if (state.records.len > 257) return error.InvalidPeerState;
         try validateSettings(state.settings);
         var records = rt.List(Record).init(rt.alloc);
         defer records.deinit();
@@ -434,12 +433,11 @@ pub const Manager = struct {
             std.json.parseFromSliceLeaky(LoadedState(Blocked), a, bytes, options) catch return error.InvalidPeerState
         else blk: {
             const v1 = std.json.parseFromSliceLeaky(LoadedState(Label), a, bytes, options) catch return error.InvalidPeerState;
-            if (v1.blacklist.len > max_candidates) return error.InvalidPeerState;
             const blacklist = try a.alloc(Blocked, v1.blacklist.len);
             for (v1.blacklist, blacklist) |peer, *item| item.* = .{ .peer = peer };
             break :blk LoadedState(Blocked){ .version = 1, .settings = v1.settings, .records = v1.records, .blacklist = blacklist, .candidates = v1.candidates };
         };
-        if (old.records.len > max_candidates or old.blacklist.len > max_candidates or old.candidates.len > max_candidates) return error.InvalidPeerState;
+        if (old.records.len > max_candidates or old.candidates.len > max_candidates) return error.InvalidPeerState;
         var records = rt.List(AddressRecord).init(a);
         var unique = std.AutoHashMap(Label, void).init(a);
         for (old.records) |saved| {
@@ -1456,6 +1454,13 @@ fn testConfig(path: []const u8) Config {
     rt.alloc = std.testing.allocator;
     return .{ .runtime = .{ .data_dir = path }, .p2p = .{ .enabled = false }, .api = .{ .p2p_fast_peer_uuid = "11111111-1111-4111-8111-111111111111" } };
 }
+const oversized_blacklist_count = 4097;
+fn oversizedBlacklistPeers(a: std.mem.Allocator) ![][]const u8 {
+    const peers = try a.alloc([]const u8, oversized_blacklist_count);
+    for (peers, 0..) |*peer, i| peer.* = try std.fmt.allocPrint(a, "blocked-{d}.example.com:8333", .{i});
+    return peers;
+}
+
 fn testPath(tmp: *const std.testing.TmpDir) ![]u8 {
     return std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
 }
@@ -1815,6 +1820,74 @@ test "peer retry expiry blacklists runtime entries while zero-win peers remain u
     try m.policyLocked(rt.now(), false);
     try std.testing.expect(m.blacklisted("8.8.8.8:8333"));
     try std.testing.expect(!m.blacklisted("1.1.1.1:8333"));
+}
+
+test "peer blacklist retains more than 4096 entries across persistence and paging" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var m = try Manager.init(&c, &e);
+    defer m.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(rt.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const peers = try oversizedBlacklistPeers(a);
+    for (peers, 0..) |peer, i| try m.blacklistPeer(peer, .removed, @intCast(i));
+
+    try std.testing.expectEqual(oversized_blacklist_count, m.blacklist.items.len);
+    try std.testing.expect(m.blacklisted(peers[0]));
+    m.dirty = true;
+    try m.saveLocked();
+
+    var restored = try Manager.init(&c, &e);
+    defer restored.deinit();
+    try restored.load();
+    try std.testing.expectEqual(oversized_blacklist_count, restored.blacklist.items.len);
+    try std.testing.expect(restored.blacklisted(peers[0]));
+    try std.testing.expect(restored.blacklisted(peers[oversized_blacklist_count - 1]));
+
+    const oldest = try restored.blockedPage(a, .{ .offset = oversized_blacklist_count - 1, .limit = 1 });
+    try std.testing.expectEqual(oversized_blacklist_count, oldest.total);
+    try std.testing.expectEqual(@as(usize, 1), oldest.items.len);
+    try std.testing.expectEqualStrings(peers[0], oldest.items[0].peer);
+}
+
+test "legacy peer state migrates blacklists larger than 4096" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer rt.alloc.free(path);
+    const c = testConfig(path);
+    var e: Engine = undefined;
+    var version_one = try Manager.init(&c, &e);
+    defer version_one.deinit();
+    var version_three = try Manager.init(&c, &e);
+    defer version_three.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(rt.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const peers = try oversizedBlacklistPeers(a);
+    const v1_blacklist = try a.alloc(Label, peers.len);
+    const v3_blacklist = try a.alloc(Blocked, peers.len);
+    for (peers, 0..) |peer, i| {
+        v1_blacklist[i] = Label.init(peer);
+        v3_blacklist[i] = .{ .peer = Label.init(peer), .reason = .removed, .blockedMs = @intCast(i) };
+    }
+
+    const v1_state = try rt.json(a, LoadedState(Label){ .version = 1, .settings = .{}, .records = &.{}, .blacklist = v1_blacklist });
+    try version_one.loadLegacyState(v1_state, 1);
+    try std.testing.expectEqual(oversized_blacklist_count, version_one.blacklist.items.len);
+    try std.testing.expect(version_one.blacklisted(peers[0]));
+
+    const v3_state = try rt.json(a, LoadedState(Blocked){ .version = 3, .settings = .{}, .records = &.{}, .blacklist = v3_blacklist });
+    try version_three.loadLegacyState(v3_state, 3);
+    try std.testing.expectEqual(oversized_blacklist_count, version_three.blacklist.items.len);
+    try std.testing.expect(version_three.blacklisted(peers[oversized_blacklist_count - 1]));
 }
 
 test "version one blacklist migrates with unknown reason and keeps peer history" {

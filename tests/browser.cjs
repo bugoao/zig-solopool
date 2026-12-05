@@ -20,9 +20,21 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
   try {
     const page = await browser.newPage({ viewport: { width: 1360, height: 1200 } });
     page.on("pageerror", (error) => errors.push(error.message));
+    await page.addInitScript(() => {
+      window.__intervalDelays = [];
+      const nativeSetInterval = window.setInterval.bind(window);
+      window.setInterval = (callback, delay, ...args) => {
+        window.__intervalDelays.push(delay);
+        return nativeSetInterval(callback, delay, ...args);
+      };
+    });
     await page.goto(server.dashboard);
     await page.locator("#status").filter({ hasText: "运行正常" }).waitFor();
     await page.locator("#p2p-events li").first().waitFor();
+    const intervalDelays = await page.evaluate(() => window.__intervalDelays);
+    assert.equal(intervalDelays.filter((delay) => delay === 10000).length, 2, intervalDelays);
+    assert.equal(intervalDelays.includes(3000), false, intervalDelays);
+    results.push("dashboard_stats_and_peer_refresh_intervals_are_10_seconds");
     assert.equal(await page.locator("#endpoint").count(), 0);
     await page.waitForFunction(() => document.querySelector("#network-hashrate").textContent !== "—");
     const dashboardStats = await (await page.request.get(new URL("/api/stats", server.dashboard).href)).json();
