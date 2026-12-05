@@ -166,14 +166,14 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `max_pending_blocks` | `256` | 待提交区块预算 |
 | `stats_interval_secs` | `30` | 统计采样与保存间隔 |
 
-服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。升级时自动读取 v1/v2/v3 节点状态及旧固定列表镜像，随后写为 v4；旧候选缓存会清空并重新发现。黑名单持久化只保留地址，重启后原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
+服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。P2P 节点状态使用 v4 格式，启动时不会迁移旧格式状态或从固定节点导出镜像恢复节点。黑名单持久化只保留地址，重启后原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
 
 ### 轻量持久化文件职责
 
 - `stats.json` v2：汇总统计、最近 24 小时算力曲线（最多 2880 点）、最佳 share 和最近 4096 个区块；区块使用字符串保存 hash、UA、en1 和结果。兼容 v1，worker 会话和最近 share 列表只保存在内存中。
 - `p2p-fast-addresses.json` v4：节点设置、固定/自动节点的必要状态和快速区块历史、黑名单地址。这是节点成员关系的权威状态。
 - `p2p-fast-auto.json`：待选择候选的地址字符串数组。数组顺序表示本机首次发现入池顺序，队首先取；重复发现不改变位置，重启保持顺序。与已知状态、黑名单和配置节点去重，关闭 IPv6 时过滤 IPv6 候选。
-- `p2p-fast-peers.json`：固定节点导出镜像；有效状态存在时不从镜像合并旧数据，镜像可从状态重建。
+- `p2p-fast-peers.json`：固定节点导出镜像，只从权威状态重建，不作为节点状态读取。
 
 候选数严格低于自动目标的 5 倍时开始补充，持续至 4096；默认目标 30，低于 150 时补充。补充只追加到队尾，不会让剩余旧候选一直用不到。手动发现结束后恢复正常水位判断。
 
