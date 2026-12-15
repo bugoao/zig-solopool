@@ -56,6 +56,12 @@ fn classify(result: std.json.Value) !Outcome {
 }
 
 pub const Submitter = struct {
+    const Lane = enum { first, retry };
+    pub const Status = struct {
+        storage: bool,
+        submission: struct { available: bool, pending: u32, capacity: u32, rejected: u64 },
+    };
+
     config: *const Config,
     rpc: *Rpc,
     engine: *Engine,
@@ -65,15 +71,17 @@ pub const Submitter = struct {
     pending: rt.List(*Candidate),
     writes: rt.List(*Candidate),
     known: std.AutoHashMap(btc.Hash, void),
-    work_ready: std.Io.Condition = .init,
+    first_ready: std.Io.Condition = .init,
+    retry_ready: std.Io.Condition = .init,
     write_ready: std.Io.Condition = .init,
     closing: bool = false,
-    thread: ?std.Thread = null,
+    first_workers: [2]?std.Thread = @splat(null),
+    retry_worker: ?std.Thread = null,
     writer: ?std.Thread = null,
     pending_dir: []const u8,
     failed_dir: []const u8,
     storage_errors: usize = 0,
-    healthy: std.atomic.Value(bool) = .init(true),
+    capacity_rejections: u64 = 0,
     tip: ?btc.Hash = null,
     tip_epoch: u64 = 0,
 
@@ -105,15 +113,31 @@ pub const Submitter = struct {
         s.mutex.unlock();
         s.destroy(c);
     }
-    /// Takes ownership of bytes on success. Reserve retry space even for the
-    /// candidate currently inside submitblock, so requeue never allocates.
+    pub fn status(s: *Submitter) Status {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        const pending = s.known.count();
+        const capacity = s.config.runtime.max_pending_blocks;
+        return .{ .storage = s.storage_errors == 0, .submission = .{
+            .available = pending < capacity and !s.closing and !rt.stopping.load(.acquire),
+            .pending = pending,
+            .capacity = capacity,
+            .rejected = s.capacity_rejections,
+        } };
+    }
+    /// Takes ownership of bytes on success. Reserve retry space even for
+    /// candidates currently inside submitblock, so requeue never allocates.
     pub fn enqueue(s: *Submitter, bytes: []u8, height: u32, identity: metrics.Identity, context: *anyopaque, wake: *const fn (*anyopaque) void) !*Receipt {
         if (bytes.len < 81 or bytes.len > 4000000) return error.InvalidCandidate;
         const hash = btc.hash(bytes[0..80]);
         s.mutex.lock();
         defer s.mutex.unlock();
         if (s.known.contains(hash)) return error.DuplicateCandidate;
-        if (s.known.count() >= s.config.runtime.max_pending_blocks or s.closing or rt.stopping.load(.acquire)) return error.SubmitQueueFull;
+        if (s.closing or rt.stopping.load(.acquire)) return error.SubmitQueueFull;
+        if (s.known.count() >= s.config.runtime.max_pending_blocks) {
+            s.capacity_rejections +|= 1;
+            return error.SubmitQueueFull;
+        }
         const c = try rt.alloc.create(Candidate);
         errdefer rt.alloc.destroy(c);
         const receipt = try rt.alloc.create(Receipt);
@@ -126,7 +150,7 @@ pub const Submitter = struct {
         s.stats.block(hash, height, identity, "queued", false);
         s.pending.appendAssumeCapacity(c);
         s.writes.appendAssumeCapacity(c);
-        s.work_ready.signal(rt.io);
+        s.first_ready.signal(rt.io);
         s.write_ready.signal(rt.io);
         rt.log("block found", .{ .height = height, .bytes = bytes.len });
         return receipt;
@@ -160,7 +184,6 @@ pub const Submitter = struct {
         if (c.storage_error == failed) return;
         c.storage_error = failed;
         if (failed) s.storage_errors += 1 else s.storage_errors -= 1;
-        s.healthy.store(s.storage_errors == 0, .release);
     }
     fn storageFailed(s: *Submitter, c: *Candidate, err: anyerror) void {
         s.storage(c, true);
@@ -249,19 +272,25 @@ pub const Submitter = struct {
         try s.recover();
         s.writer = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, writeLoop, .{s});
         errdefer s.join();
-        s.thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{s});
+        for (&s.first_workers) |*worker| worker.* = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{ s, .first });
+        s.retry_worker = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{ s, .retry });
         rt.log("block submit queue ready", .{ .mode = "parallel_submit_and_persist", .pending_dir = s.pending_dir, .failed_dir = s.failed_dir });
     }
     pub fn join(s: *Submitter) void {
         s.mutex.lock();
         s.closing = true;
-        s.work_ready.signal(rt.io);
+        s.first_ready.broadcast(rt.io);
+        s.retry_ready.signal(rt.io);
         s.write_ready.signal(rt.io);
         s.mutex.unlock();
         if (s.writer) |t| t.join();
-        if (s.thread) |t| t.join();
+        for (&s.first_workers) |*worker| {
+            if (worker.*) |t| t.join();
+            worker.* = null;
+        }
+        if (s.retry_worker) |t| t.join();
         s.writer = null;
-        s.thread = null;
+        s.retry_worker = null;
         for (s.pending.items) |c| {
             if (!c.durable and c.terminal == .none) s.persist(c, null) catch |err| s.storageFailed(c, err);
         }
@@ -277,29 +306,29 @@ pub const Submitter = struct {
                 if (std.mem.eql(u8, &parent, &tip)) c.due = 0;
             }
         }
-        s.work_ready.signal(rt.io);
+        s.retry_ready.signal(rt.io);
     }
-    fn nextCandidate(s: *Submitter) ?*Candidate {
+    fn nextCandidate(s: *Submitter, lane: Lane) ?*Candidate {
+        const ready = if (lane == .first) &s.first_ready else &s.retry_ready;
         s.mutex.lock();
         defer s.mutex.unlock();
         while (!s.closing and !rt.stopping.load(.acquire)) {
             const now = rt.mono();
             var deadline: ?i64 = null;
-            var selected: ?usize = null;
             for (s.pending.items, 0..) |c, i| {
+                // Only live first attempts own a receipt. Recovered files and
+                // requeues have none, even when their saved attempts is zero.
+                if ((c.receipt != null) != (lane == .first)) continue;
                 if (c.due <= now) {
-                    if (selected == null or c.attempts == 0) selected = i;
-                    if (c.attempts == 0) break;
-                } else deadline = @min(deadline orelse c.due, c.due);
-            }
-            if (selected) |i| {
-                const c = s.pending.orderedRemove(i);
-                c.tip_epoch = s.tip_epoch;
-                return c;
+                    _ = s.pending.orderedRemove(i);
+                    c.tip_epoch = s.tip_epoch;
+                    return c;
+                }
+                deadline = @min(deadline orelse c.due, c.due);
             }
             if (deadline) |due| {
-                s.work_ready.waitTimeout(rt.io, &s.mutex.inner, rt.timeout(due - now)) catch {};
-            } else s.work_ready.waitUncancelable(rt.io, &s.mutex.inner);
+                ready.waitTimeout(rt.io, &s.mutex.inner, rt.timeout(due - now)) catch {};
+            } else ready.waitUncancelable(rt.io, &s.mutex.inner);
         }
         return null;
     }
@@ -318,6 +347,7 @@ pub const Submitter = struct {
             c.bytes = &.{};
         }
         s.pending.appendAssumeCapacity(c);
+        s.retry_ready.signal(rt.io);
     }
     fn attempt(s: *Submitter, c: *Candidate) !void {
         // First submit and file sync overlap. Never race a pending-file cleanup
@@ -368,8 +398,8 @@ pub const Submitter = struct {
         s.storage(c, false);
         s.finish(c);
     }
-    fn run(s: *Submitter) void {
-        while (s.nextCandidate()) |c| {
+    fn run(s: *Submitter, lane: Lane) void {
+        while (s.nextCandidate(lane)) |c| {
             if (c.terminal == .none) {
                 if (c.bytes.len == 0) {
                     s.loadCandidate(c) catch |err| {

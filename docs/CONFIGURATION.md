@@ -111,6 +111,8 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 
 公开查询包括 `/api/config`、`/api/stats`、`/api/workers`、`/api/shares`、`/api/blocks`、`/api/info/chart` 和 `/api/p2p/activity`。兼容查询还包括 `/api/pool`、`/api/network`、`/api/info` 及固定收款地址范围内的 `/api/client/:address/...`。
 
+`/api/blocks` 中的 `accepted` 记录节点曾接收该区块，重组不会修改历史计数。后台通过 `getblockheader` 复核已接收的区块，优先查询近期记录，每个区块至少间隔 15 秒复查。主链区块的 `chain_status` 为 `active_chain`，`confirmations` 为确认数。脱离主链时分别为 `orphaned` 和 `-1`。重启后尚未查询或查询失败时分别为 `unknown` 和 `null`。历史记录较多或 RPC 响应慢时，更新可能延迟。
+
 公开 `/api/p2p/activity` 的 `peer` 字段仅包含可判定为公网的数字 IPv4 或 IPv6 地址和端口。对域名和非公网地址，该字段返回 `null`，页面显示匿名 `peerId`。判断基于地址字面值。认证后的列表、详情和播报包含完整端点。
 
 管理接口使用 `/api/p2p-fast/` 前缀。原有 `peers`、`peers/export`、`peers/probe`、`auto` 和 `activity` 可单独查询或操作，管理页面使用以下接口。
@@ -168,7 +170,9 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `max_pending_blocks` | `256` | 同时接纳的唯一候选上限，范围 1–4096，含写盘、等待、在途、退避和本地确认清理 |
 | `stats_interval_secs` | `30` | 统计采样与保存间隔 |
 
-降低上限后仍会恢复原有候选。积压达到上限时，新候选返回 Stratum 错误码 20，连接保持可用。请监控 `SubmitQueueFull`、`block storage failed` 和 `pending block recovery invalid` 日志，检查 Core、磁盘空间、目录权限及保留的损坏文件。对同一数据目录只运行一个实例。
+降低上限后仍会恢复原有候选。积压达到上限时，新候选返回 Stratum 错误码 20，连接保持可用，`/readyz` 返回 HTTP 503。`/readyz` 和 `/api/stats` 均提供 `submission` 对象，其中 `available` 表示队列是否接纳新候选，`pending` 为已占用数量，`capacity` 为上限，`rejected` 为本次启动以来因容量不足拒绝的次数。
+
+请监控 `SubmitQueueFull`、`block storage failed` 和 `pending block recovery invalid` 日志，检查 Core、磁盘空间、目录权限及保留的损坏文件。对同一数据目录只运行一个实例。
 
 服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。P2P 节点状态使用 v4 格式，启动时不会迁移旧格式状态或从固定节点导出镜像恢复节点。黑名单持久化只保留地址，重启后原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
 

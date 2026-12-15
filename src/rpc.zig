@@ -243,6 +243,19 @@ pub const Rpc = struct {
     pub fn regular(r: *Rpc, method: []const u8, params: anytype) !std.json.Parsed(std.json.Value) {
         return r.call(method, params, r.config.bitcoind.rpc_timeout_ms);
     }
+    pub fn blockConfirmations(r: *Rpc, hash: btc.Hash) !i64 {
+        const displayed = try btc.display(rt.alloc, hash);
+        defer rt.alloc.free(displayed);
+        var response = try r.regular("getblockheader", .{ displayed, true });
+        defer response.deinit();
+        return parseConfirmations(displayed, rt.get(response.value, "result"));
+    }
+    fn parseConfirmations(displayed: []const u8, header: std.json.Value) !i64 {
+        const count = rt.get(header, "confirmations");
+        if (!std.mem.eql(u8, displayed, rt.str(rt.get(header, "hash"))) or count != .integer or
+            (count.integer != -1 and count.integer <= 0)) return error.InvalidRpcResponse;
+        return count.integer;
+    }
     pub fn longpoll(r: *Rpc, params: anytype) !std.json.Parsed(std.json.Value) {
         // Idle longpoll is healthy. Cancel only for shutdown or transport error,
         // so abandoned requests cannot accumulate in Core's RPC work queue.
@@ -310,6 +323,23 @@ test "RPC envelope rejects missing results and mismatched ids and versions" {
         var parsed = try rt.parse(std.testing.allocator, body);
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidRpcResponse, Rpc.validateResponse("submitblock", .ok, parsed.value));
+    }
+}
+
+test "confirmation counts require the requested header and a valid signed count" {
+    rt.io = std.testing.io;
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for ([_][]const u8{ "null", "0", "-2", "1.0", "\"1\"", "true", "1", "-1" }, 0..) |count, i| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"hash\":\"{s}\",\"confirmations\":{s}}}", .{ hash, count });
+        defer std.testing.allocator.free(body);
+        var parsed = try rt.parse(std.testing.allocator, body);
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidRpcResponse, Rpc.parseConfirmations("mismatched", parsed.value));
+        if (i < 6) {
+            try std.testing.expectError(error.InvalidRpcResponse, Rpc.parseConfirmations(hash, parsed.value));
+        } else {
+            try std.testing.expectEqual(@as(i64, if (i == 6) 1 else -1), try Rpc.parseConfirmations(hash, parsed.value));
+        }
     }
 }
 

@@ -78,6 +78,7 @@ fn run(init: std.process.Init) !u8 {
         var rpc = Rpc.init(c);
         defer rpc.deinit();
         var engine = Engine.init(c, &rpc);
+        engine.stats = &stats;
         defer engine.deinit();
         var submitter = try Submitter.init(c, &rpc, &engine, &stats, stats_path);
         defer submitter.deinit();

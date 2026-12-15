@@ -354,7 +354,7 @@ def check_fast_job_submission(pool, core, peer, checked):
     return child_hash
 
 
-def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
+def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked):
     rpc, payout, public = core.rpc, core.payout, pool.get
     announced_hash = rpc("generatetoaddress", 1, payout)[0]
     events = until(lambda: [e for e in public("/api/p2p/activity")["events"] if e["hash"] == announced_hash and e["confirmed"]], description="real P2P announcement and Core confirmation")
@@ -407,11 +407,24 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, checked):
         compact_header_job_latency_ms = (time.perf_counter() - compact_header_received_at) * 1000
         assert takeover_job[8] is True and not takeover_job[4], takeover_job
         fake_peer.send_remainder(compact_remainder)
+        late_share, _, _, _ = miner.solve(takeover_job, extra_seed=44, want_block=False)
+        child, child_hash, _, _ = miner.solve(takeover_job, extra_seed=45)
+        proxy.template_transform = lambda gbt: dict(gbt, submitold=False) if gbt["previousblockhash"] == takeover_hash else gbt
         submitted = rpc("submitblock", (takeover_header + b"\x01" + witness_coinbase(cb)).hex())
         assert submitted is None, submitted
         until(lambda: any(e["hash"] == takeover_hash and e["confirmed"] for e in public("/api/p2p/activity")["events"]), description="authoritative GBT takeover")
         until(lambda: not public("/api/stats")["job"]["fast"], description="GBT full job")
         checked("p2p_compact_header_publishes_before_body_drain_and_gbt_takes_over", {"hash": takeover_hash, "header_to_job_ms": round(compact_header_job_latency_ms, 3)})
+
+        full = miner.wait_job(previous_hash=takeover_hash, job_id=int(takeover_job[0], 16) + 1)
+        assert full[8] is True, full
+        assert miner.request("mining.submit", late_share)["error"][0] == 21
+        receipt = miner.request("mining.submit", child)
+        assert receipt["result"] is True, receipt
+        until(lambda: rpc("getbestblockhash") == child_hash, description="in-flight fast block confirmed by Core")
+        proxy.template_transform = None
+        miner.wait_job(previous_hash=child_hash)
+        checked("submitold_false_preserves_only_same_parent_fast_blocks", {"hash": child_hash})
 
         tip = check_fast_job_submission(pool, core, fake_peer, checked)
         current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
@@ -529,7 +542,7 @@ def run(args):
                 checked("stratum_subscribe_authorize_bip310", {"extranonce1": miner.ex1.hex(), "extranonce2_size": miner.ex2_size, "job": job[0]})
                 check_retarget(pool, proxy, checked)
                 stale_fields = check_mining(pool, core, miner, args.benchmark_shares, evidence)
-                check_peer_notifications(pool, core, miner, manage, peer_rows[0]["peerId"], checked)
+                check_peer_notifications(pool, core, miner, manage, peer_rows[0]["peerId"], proxy, checked)
                 check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked)
 
                 # Management mutations must persist independently of configured peers.

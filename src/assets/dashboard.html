@@ -889,7 +889,7 @@
               ]
             : tab === "shares"
               ? ["矿机", "哈希", "实际难度", "分配难度", "结果", "时间"]
-              : ["高度", "区块哈希", "发现矿机", "节点结果", "时间"];
+              : ["高度", "区块哈希", "发现矿机", "节点结果", "链状态", "时间"];
         $("thead").replaceChildren();
         const head = document.createElement("tr");
         for (const label of columns) {
@@ -941,6 +941,9 @@
                       short(r.hash),
                       minerIdentity(r),
                       r.accepted ? "已接收" : r.result,
+                      r.chain_status === "active_chain"
+                        ? "主链 · " + number(r.confirmations) + " 次确认"
+                        : r.chain_status === "orphaned" ? "已脱离主链" : "未知",
                       time(r.timestampMs),
                     ];
           cells.forEach((value, i) => {

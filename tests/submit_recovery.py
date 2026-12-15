@@ -7,10 +7,12 @@ import os
 from contextlib import ExitStack, closing
 from pathlib import Path
 from queue import Queue
+from threading import Event
 
 from integration import Core, Pool, until
 from matrix_support import Evidence
 from protocol_harness import RpcProxy
+from rpc_readiness import readiness
 
 
 def crash_recovery(args, core, proxy, config, evidence):
@@ -49,11 +51,59 @@ def capacity(args, core, proxy, config, evidence):
             assert proxy.submit_started.wait(3)
             response = miner.request("mining.submit", second)
             assert response["result"] is False and response["error"][0] == 20, response
+            status, body = readiness(pool)
+            assert status == 503 and not body["ready"] and body["rpc"] and body["storage"], (status, body)
+            assert body["submission"] == {"available": False, "pending": 1, "capacity": 1, "rejected": 1}, body
+            stats = pool.get("/api/stats")
+            assert not stats["ready"] and stats["submission"] == body["submission"]
             assert miner.request("mining.ping", [])["result"] is True
             assert not (pool.data_dir / "pending-blocks" / (second_hash + ".json")).exists()
             proxy.release_submissions.set()
             until(lambda: core.rpc("getbestblockhash") == first_hash, description="first candidate accepted")
+            until(lambda: readiness(pool)[0] == 200, description="capacity restored after cleanup")
+            assert pool.get("/readyz")["submission"] == {"available": True, "pending": 0, "capacity": 1, "rejected": 1}
     evidence.check("inflight_candidate_counts_towards_limit_and_busy_miner_stays_connected")
+
+
+def overlap(args, core, proxy, config, evidence):
+    config["bitcoind"]["rpc_timeout_ms"] = 10000
+    retry, first, release = Event(), Event(), Event()
+    with closing(Pool(args.pool, evidence.directory / "overlap", config, duration=60)) as pool:
+        miner, job = pool.miner()
+        with closing(miner):
+            a, _, _, header_a = miner.solve(job, extra_seed=1)
+            b, _, _, header_b = miner.solve(job, extra_seed=2)
+            c, winner, _, _ = miner.solve(job, extra_seed=3)
+
+            def submit(block):
+                if block.startswith(header_a.hex()):
+                    if proxy.call_count("submitblock") == 1:
+                        return "inconclusive"
+                    retry.set()
+                elif block.startswith(header_b.hex()):
+                    first.set()
+                else:
+                    return core.rpc("submitblock", block)
+                if not release.wait(9):
+                    raise RuntimeError("Timed out releasing blocked submissions")
+                return "test-reject"
+
+            proxy.submit_result = submit
+            try:
+                assert miner.request("mining.submit", a)["result"] is True
+                assert retry.wait(3), "retry did not start"
+                assert miner.request("mining.submit", b)["result"] is True
+                assert first.wait(2), "retry blocked a new candidate"
+                assert miner.request("mining.submit", c)["result"] is True
+                until(lambda: core.rpc("getbestblockhash") == winner, timeout=2,
+                      description="a second first attempt before releasing either blocked RPC")
+            finally:
+                release.set()
+            until(lambda: not list((pool.data_dir / "pending-blocks").glob("*.json*")),
+                  description="all three submissions cleaned up")
+            assert proxy.call_count("submitblock") == 4
+            assert pool.get("/api/stats")["totals"]["blocks_accepted"] == 1
+    evidence.check("two_first_submissions_overlap_while_a_retry_is_blocked")
 
 
 def backlog(args, core, proxy, config, evidence):
@@ -248,7 +298,7 @@ def run(args):
     try:
         with ExitStack() as stack:
             core = stack.enter_context(closing(Core(evidence.directory, args.bitcoind)))
-            for case in (crash_recovery, capacity, backlog, malformed, storage_failure,
+            for case in (crash_recovery, capacity, overlap, backlog, malformed, storage_failure,
                          retry_checkpoint, storage_recovery_before_ack, corrupt):
                 if args.case and case.__name__ != args.case:
                     continue
@@ -267,7 +317,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pool", type=Path, required=True)
     parser.add_argument("--bitcoind", type=Path, required=True)
-    parser.add_argument("--case", choices=("crash_recovery", "capacity", "backlog", "malformed",
+    parser.add_argument("--case", choices=("crash_recovery", "capacity", "overlap", "backlog", "malformed",
                                             "storage_failure", "retry_checkpoint",
                                             "storage_recovery_before_ack", "corrupt"))
     raise SystemExit(0 if run(parser.parse_args()) else 1)

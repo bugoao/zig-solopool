@@ -542,6 +542,30 @@ test "stats persistence keeps totals and charts without session details" {
     try std.testing.expect(std.mem.indexOf(u8, saved_bytes, "\"blocks\"") != null);
 }
 
+test "overdue block checks never starve an unchecked older block during slow RPCs" {
+    rt.io = std.testing.io;
+    rt.alloc = std.testing.allocator;
+    var stats = metrics.Metrics.init();
+    defer stats.deinit();
+    const Rpc = struct {
+        pub fn blockConfirmations(_: *@This(), _: [32]u8) !i64 {
+            return 1;
+        }
+    };
+    var rpc: Rpc = .{};
+    for (0..17) |i| stats.block(@splat(@intCast(i)), 100, .{}, "accepted", true);
+    for (0..17) |_| {
+        stats.refreshBlockStatus(&rpc);
+        // Every previous check is already due again by the next tick.
+        for (stats.blocks_list.items) |*b| {
+            if (b.next_check_ms != 0) b.next_check_ms = rt.mono() - 1;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(rt.alloc);
+    defer arena.deinit();
+    for (try stats.blocks(arena.allocator())) |b| try std.testing.expectEqual(.active_chain, b.chain_status);
+}
+
 test "block history when restarted preserves public fields and counts retries once" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;

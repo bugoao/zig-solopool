@@ -39,14 +39,14 @@ pub const Totals = struct { accepted: u64 = 0, rejected: u64 = 0, stale: u64 = 0
 pub const Identity = struct { agent: Label = .{}, ex1: Label = .{} };
 const Share = struct { identity: Identity, hash: btc.Hash, difficulty: f64, assigned: f64, time: i64, block: bool };
 // Keep the legacy worker field readable in version-1 snapshots, but never publish it.
-pub const Block = struct { hash: btc.Hash, height: u32, worker: Label = .{}, identity: Identity = .{}, time: i64, result: Label, accepted: bool = false };
+pub const Block = struct { hash: btc.Hash, height: u32, worker: Label = .{}, identity: Identity = .{}, time: i64, result: Label, accepted: bool = false, confirmations: ?i64 = null, next_check_ms: i64 = 0 };
 pub const Point = struct { time: i64, hashrate: f64, workers: usize };
 pub const BestSharePoint = struct { time: i64, difficulty: f64 };
 // Public miner identity is UA + en1 only; usernames can contain payout addresses.
 pub const WorkerDto = struct { userAgent: []const u8, extranonce1: []const u8, active: bool, startTime: i64, lastSeen: i64, accepted: u64, rejected: u64, bestDifficulty: f64, difficulty: f64, hashRate: f64 };
 const WorkerSnapshot = struct { agent: Label, ex1: Label, active: bool, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64, hashrate: f64 };
 pub const ShareDto = struct { userAgent: []const u8, extranonce1: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
-pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
+pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool, confirmations: ?i64, chain_status: enum { unknown, active_chain, orphaned } };
 const LegacyWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
 const LegacySaved = struct { version: u32, totals: Totals, workers: []const LegacyWorker, blocks: []const Block, chart: []const Point, best_share: [48]BestShareBucket = @splat(.{}), best_share_agent: []const u8 = "" };
 const SavedBlock = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
@@ -299,6 +299,38 @@ pub const Metrics = struct {
             return snapshot;
         }
     }
+    // Check one header per background tick. Earliest deadline wins, newest
+    // record first on ties. Never hold the metrics lock across an RPC.
+    pub fn refreshBlockStatus(m: *Metrics, rpc: anytype) void {
+        const hash = blk: {
+            m.mutex.lock();
+            defer m.mutex.unlock();
+            const now = rt.mono();
+            var due: ?*Block = null;
+            var i = m.blocks_list.items.len;
+            while (i > 0) {
+                i -= 1;
+                const b = &m.blocks_list.items[i];
+                if (!b.accepted or b.next_check_ms > now) continue;
+                if (due == null or b.next_check_ms < due.?.next_check_ms) due = b;
+                if (b.next_check_ms == 0) break;
+            }
+            break :blk (due orelse return).hash;
+        };
+        const confirmations = rpc.blockConfirmations(hash) catch |err| blk: {
+            if (rt.stopping.load(.acquire)) return;
+            rt.warn("block confirmation check failed", .{ .reason = @errorName(err) });
+            break :blk null;
+        };
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        for (m.blocks_list.items) |*b| {
+            if (!b.accepted or !std.mem.eql(u8, &hash, &b.hash)) continue;
+            b.confirmations = confirmations;
+            b.next_check_ms = rt.mono() + 15_000;
+            return;
+        }
+    }
     pub fn blocks(m: *Metrics, a: std.mem.Allocator) ![]BlockDto {
         var snapshot = try m.snapshotBlocks();
         defer snapshot.deinit();
@@ -320,7 +352,7 @@ pub const Metrics = struct {
             const ex1 = try a.dupe(u8, b.identity.ex1.text());
             errdefer a.free(ex1);
             const result = try a.dupe(u8, b.result.text());
-            o.* = .{ .hash = hash, .height = b.height, .userAgent = agent, .extranonce1 = ex1, .timestampMs = b.time, .result = result, .accepted = b.accepted };
+            o.* = .{ .hash = hash, .height = b.height, .userAgent = agent, .extranonce1 = ex1, .timestampMs = b.time, .result = result, .accepted = b.accepted, .confirmations = b.confirmations, .chain_status = if (b.confirmations) |n| (if (n == -1) .orphaned else .active_chain) else .unknown };
             initialized += 1;
         }
         return out;
@@ -446,6 +478,8 @@ pub const Metrics = struct {
             for (legacy.value.blocks) |entry| {
                 var restored = entry;
                 restored.worker = .{};
+                restored.confirmations = null;
+                restored.next_check_ms = 0;
                 m.blocks_list.appendAssumeCapacity(restored);
             }
             for (legacy.value.chart) |point| if (point.time >= oldest and point.time <= now) try m.points.append(point);

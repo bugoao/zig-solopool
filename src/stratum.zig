@@ -507,7 +507,7 @@ const Client = struct {
         var i: usize = 0;
         while (i < c.assignments.items.len) {
             const a = c.assignments.items[i];
-            if (a.expires <= rt.mono() or !c.server.engine.live(a.job.id)) {
+            if (a.expires <= rt.mono() or c.server.engine.workStatus(a.job.id) == .expired) {
                 const old = c.assignments.orderedRemove(i);
                 const prev = old.job.prev;
                 var retained = false;
@@ -842,6 +842,11 @@ const Client = struct {
         const h = btc.header(rolling.assemble(a.job.version, a.mask, version_bits), a.job.prev, root, time, a.job.bits, nonce);
         const hash = btc.hash(&h);
         const is_block = btc.meets(hash, a.job.target);
+        if (a.job.fast) switch (c.server.engine.workStatus(a.job.id)) {
+            .expired => return c.rejectJob(id, job_text, "FastJobExpired"),
+            .block_only => if (!is_block) return c.rejectJob(id, job_text, "FastJobBlockOnly"),
+            .live => {},
+        };
         const accepted = btc.meets(hash, a.target);
         // A consensus-valid block remains valid when the local share target is harder.
         if (!accepted and !is_block) return c.reject(id, 23, "Low difficulty share");

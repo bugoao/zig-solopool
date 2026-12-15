@@ -4,7 +4,8 @@ const btc = @import("bitcoin.zig");
 const Config = @import("config.zig").Config;
 const Rpc = @import("rpc.zig").Rpc;
 pub const Job = @import("job.zig").Job;
-const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64) };
+const WorkStatus = enum { expired, live, block_only };
+const Entry = struct { job: *Job, expires: i64 = std.math.maxInt(i64), status: WorkStatus = .live };
 const PublishMode = enum { template, recovery, fast };
 pub const FastHeaderResult = struct { hash: btc.Hash, published: bool };
 const ZmqRefresh = struct { hash: ?btc.Hash, topics: u8 };
@@ -41,6 +42,7 @@ pub const Engine = struct {
     failure_since: ?i64 = null,
     last_refresh: i64 = 0,
     network_hashrate: ?f64 = null,
+    stats: ?*@import("metrics.zig").Metrics = null,
     notify_context: ?*anyopaque = null,
     notify: ?*const fn (*anyopaque, *Job, bool) void = null,
     // Installed before start. Invoked with refresh_mutex held and mutex released.
@@ -102,13 +104,16 @@ pub const Engine = struct {
         return e.current != null and (e.online or (e.failure_since != null and rt.mono() - e.failure_since.? < e.config.bitcoind.failure_grace_ms));
     }
     pub fn live(e: *Engine, id: u64) bool {
+        return e.workStatus(id) == .live;
+    }
+    pub fn workStatus(e: *Engine, id: u64) WorkStatus {
         e.mutex.lock();
         defer e.mutex.unlock();
-        if (!e.availableLocked()) return false;
+        if (!e.availableLocked()) return .expired;
         for (e.entries.items) |entry| {
-            if (entry.job.id == id and entry.expires > rt.mono()) return true;
+            if (entry.job.id == id and entry.expires > rt.mono()) return entry.status;
         }
-        return false;
+        return .expired;
     }
     pub fn snapshot(e: *Engine) Snapshot {
         e.mutex.lock();
@@ -143,6 +148,7 @@ pub const Engine = struct {
                 e.refreshNetworkHashRate();
                 next_sample = rt.mono() + network_hashrate_interval_ms;
             }
+            if (e.stats) |stats| stats.refreshBlockStatus(e.rpc);
             rt.sleep(250);
         }
     }
@@ -170,7 +176,10 @@ pub const Engine = struct {
             } else i += 1;
         }
         const max_count = @as(usize, e.config.runtime.keep_old_jobs) + e.config.runtime.max_retired_jobs + 1;
-        while (e.entries.items.len > max_count or (e.retainedBytesLocked() > e.config.runtime.max_retained_transaction_bytes and e.entries.items.len > 1)) {
+        // The active template cannot be evicted. Dropping empty fast work
+        // cannot reduce the retained bytes below that mandatory allocation.
+        const max_bytes = @max(e.config.runtime.max_retained_transaction_bytes, if (e.current) |j| j.txs.raw.len else 0);
+        while (e.entries.items.len > max_count or (e.retainedBytesLocked() > max_bytes and e.entries.items.len > 1)) {
             const old = e.entries.orderedRemove(0);
             if (old.job == e.current) {
                 e.entries.insert(0, old) catch {};
@@ -213,9 +222,17 @@ pub const Engine = struct {
         };
         j.publication = e.epoch + 1;
         j.template_clean = clean;
-        // An explicit submitold=false overrides even the late-share grace.
-        const expires = if (j.submit_old) rt.mono() + @as(i64, e.config.runtime.retired_job_max_age_secs) * 1000 else rt.mono();
+        const now = rt.mono();
+        const expires = if (j.submit_old) now + @as(i64, e.config.runtime.retired_job_max_age_secs) * 1000 else now;
         for (e.entries.items) |*entry| {
+            // A speculative job did not come from the retired GBT. Keep only
+            // in-flight network solutions while Core confirms the same parent.
+            if (entry.status == .block_only or (!j.submit_old and entry.job.fast)) {
+                const same_parent = !j.fast and entry.job.height == j.height and std.mem.eql(u8, &entry.job.prev, &j.prev);
+                entry.status = .block_only;
+                entry.expires = @min(entry.expires, if (same_parent) now + e.config.stratum.late_share_grace_ms else now);
+                continue;
+            }
             entry.expires = @min(entry.expires, expires);
         }
         e.entries.appendAssumeCapacity(.{ .job = j.retain() });
@@ -769,6 +786,32 @@ test "submitold false invalidates old work once even if the GBT fingerprint is u
         try parsed.value.object.put(parsed.arena.allocator(), "submitold", .{ .bool = true });
         try e.applyResponse(parsed.value, "event", e.failure_epoch);
         try std.testing.expect(e.live(clean));
+    }
+}
+
+test "fast work survives a restrictive GBT only for matching in-flight blocks within grace" {
+    const fixtures = @import("job_tests.zig");
+    for (0..4) |case| {
+        var c = fixtures.setup();
+        c.runtime.max_retained_transaction_bytes = 0;
+        if (case == 3) c.stratum.late_share_grace_ms = 0;
+        var rpc = Rpc.init(&c);
+        defer rpc.deinit();
+        var e = Engine.init(&c, &rpc);
+        defer e.deinit();
+        var parsed = try fixtures.template();
+        defer parsed.deinit();
+        try parsed.value.object.put(parsed.arena.allocator(), "submitold", .{ .bool = false });
+        const full = try e.buildJob(parsed.value, "event");
+        defer full.release();
+        const fast = try Job.empty(&c, e.nextId(), if (case == 1) full.height - 1 else full.height, full.version, full.bits, full.time, full.min_time, if (case == 2) @splat(3) else full.prev, "peer");
+        defer fast.release();
+        try std.testing.expect(try e.publish(fast, .fast, null));
+        // Simulate a nonempty mandatory transaction set over the configured budget.
+        full.txs.raw = try rt.alloc.realloc(full.txs.raw, 1);
+        try e.applyJob(full, "full", e.failure_epoch);
+        try std.testing.expectEqual(if (case == 0) WorkStatus.block_only else .expired, e.workStatus(fast.id));
+        try std.testing.expect(!e.live(fast.id) and e.live(full.id));
     }
 }
 

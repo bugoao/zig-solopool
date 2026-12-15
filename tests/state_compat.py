@@ -71,7 +71,11 @@ def run(args):
         # The normal snapshot interval is 24 hours. Confirmation must already be durable.
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert saved["totals"]["blocks_accepted"] == 1, saved["totals"]
-        assert saved["blocks"] == [block]
+
+        def historical(row):
+            return {k: v for k, v in row.items() if k not in ("chain_status", "confirmations")}
+
+        assert saved["blocks"] == [historical(block)]
         evidence.check("pending_cleanup_preserves_confirmation_before_periodic_save_or_shutdown")
         pool.stop()
         pool.close(); pool = None
@@ -90,10 +94,23 @@ def run(args):
         assert replies == ["duplicate"], replies
         totals = pool.get("/api/stats")["totals"]
         assert totals["blocks_found"] == totals["blocks_accepted"] == 1, totals
-        assert pool.get("/api/blocks") == [block]
+        assert [historical(row) for row in pool.get("/api/blocks")] == [historical(block)]
         saved = json.loads(path.read_text(encoding="utf-8"))
-        assert saved["totals"]["blocks_accepted"] == 1 and saved["blocks"] == [block]
+        assert saved["totals"]["blocks_accepted"] == 1 and saved["blocks"] == [historical(block)]
         evidence.check("replayed_accepted_candidate_returns_duplicate_and_keeps_one_confirmation")
+
+        def chain_state(status, confirmations):
+            row, = pool.get("/api/blocks")
+            assert historical(row) == historical(block) and row["accepted"], row
+            return row["chain_status"] == status and row["confirmations"] == confirmations
+
+        until(lambda: chain_state("active_chain", 1), description="recovered block on active chain")
+        core.rpc("invalidateblock", found_hash)
+        until(lambda: chain_state("orphaned", -1), description="orphaned block after reorg")
+        core.rpc("reconsiderblock", found_hash)
+        until(lambda: chain_state("active_chain", 1), description="reconsidered block back on chain")
+        assert pool.get("/api/stats")["totals"]["blocks_accepted"] == 1
+        evidence.check("active_chain_status_follows_reorg_without_changing_submission_history")
         pool.stop()
         return evidence.finish()
     except BaseException as error:
