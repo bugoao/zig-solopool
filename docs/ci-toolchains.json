@@ -1,0 +1,14 @@
+{
+  "bitcoin": {
+    "version": "31.1",
+    "checksums": "https://bitcoincore.org/bin/bitcoin-core-31.1/SHA256SUMS",
+    "x86_64-windows": {
+      "url": "https://bitcoincore.org/bin/bitcoin-core-31.1/bitcoin-31.1-win64.zip",
+      "sha256": "c99ef173471c58e6766d9eebd12e6c35349082eeed3939bc99eed58ef57db587"
+    },
+    "x86_64-linux": {
+      "url": "https://bitcoincore.org/bin/bitcoin-core-31.1/bitcoin-31.1-x86_64-linux-gnu.tar.gz",
+      "sha256": "b80d9c3e04da78fb6f0569685673418cf686fadba9042d926d13fb87ff503f9e"
+    }
+  }
+}

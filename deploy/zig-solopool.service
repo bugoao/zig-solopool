@@ -1,0 +1,25 @@
+[Unit]
+Description=Zig SoloPool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zigpool
+Group=zigpool
+WorkingDirectory=/var/lib/zig-solopool
+StateDirectory=zig-solopool
+StateDirectoryMode=0750
+ExecStart=/opt/zig-solopool/zig-solopool --config /etc/zig-solopool/config.json
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/zig-solopool
+
+[Install]
+WantedBy=multi-user.target

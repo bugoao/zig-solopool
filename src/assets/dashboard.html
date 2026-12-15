@@ -1,0 +1,1102 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Zig SoloPool · 独挖控制台</title>
+    <style>
+      :root {
+        --bg: #101212;
+        --panel: #181b1b;
+        --line: #2b3030;
+        --muted: #929f9c;
+        --text: #edf3ef;
+        --accent: #e7b273;
+        --green: #83c5a7;
+        --red: #ed8b83;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          14px/1.6 system-ui,
+          -apple-system,
+          "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
+      }
+      button,
+      input {
+        font: inherit;
+      }
+      button,
+      a,
+      input {
+        outline-offset: 5px;
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      header {
+        border-bottom: 1px solid var(--line);
+      }
+      .top {
+        max-width: 1360px;
+        margin: auto;
+        padding: 20px 36px;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .brandmark {
+        width: 34px;
+        height: 34px;
+        background: var(--accent);
+        color: #1b211b;
+        border-radius: 10px;
+        display: grid;
+        place-items: center;
+        font-size: 24px;
+        font-weight: 800;
+      }
+      .brand {
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.3px;
+      }
+      .subbrand {
+        font-size: 11px;
+        color: var(--muted);
+        letter-spacing: 2px;
+      }
+      .spacer {
+        flex: 1;
+      }
+      .badge {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 3px 10px;
+        font-size: 12px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .live {
+        color: var(--green);
+      }
+      .live:before {
+        content: "";
+        display: inline-block;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+        margin-right: 8px;
+      }
+      .bad {
+        color: var(--red);
+      }
+      main {
+        max-width: 1360px;
+        margin: auto;
+        padding: 36px;
+      }
+      .heading {
+        display: flex;
+        align-items: end;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 24px;
+      }
+      h1 {
+        font-size: 27px;
+        letter-spacing: -1px;
+        margin: 0 0 4px;
+      }
+      p {
+        margin: 0;
+        color: var(--muted);
+      }
+      .updated {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .cards > .card:first-child {
+        grid-column: span 2;
+      }
+      .cards > .card {
+        min-width: 0;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 22px;
+      }
+      .label {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .big {
+        font-size: 34px;
+        line-height: 1.3;
+        font-weight: 600;
+        letter-spacing: -1px;
+        font-variant-numeric: tabular-nums;
+        margin: 12px 0 8px;
+      }
+      .unit {
+        font-size: 14px;
+        font-weight: 400;
+        color: var(--muted);
+        margin-left: 6px;
+      }
+      .network-summary {
+        border-top: 1px solid var(--line);
+        margin-top: 18px;
+        padding-top: 14px;
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .network-summary .big {
+        font-size: 21px;
+        margin: 4px 0 0;
+      }
+      .big.reward-value {
+        font-size: clamp(14px, 1.25vw, 18px);
+        letter-spacing: -0.4px;
+        white-space: nowrap;
+      }
+      .reward-value .unit {
+        font-size: 12px;
+        margin-left: 4px;
+      }
+      .hint {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .positive {
+        color: var(--green);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .chartcard {
+        margin-top: 18px;
+        padding-bottom: 8px;
+      }
+      .chart {
+        height: 210px;
+        margin-top: 14px;
+        position: relative;
+      }
+      .chart svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .chart-svg text,
+      .best-share-chart svg text {
+        font-family: inherit;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .emptychart {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .axisticks {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--muted);
+        padding: 0 4px 10px;
+      }
+      .detailgrid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 18px;
+        margin-top: 18px;
+      }
+      .keyvalue {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 14px 22px;
+        margin-top: 16px;
+        font-size: 13px;
+      }
+      .keyvalue > span:nth-child(odd) {
+        color: var(--muted);
+      }
+      .keyvalue > span:nth-child(even) {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+      .best-share-chart {
+        height: 190px;
+        margin-top: 18px;
+      }
+      .best-share-chart svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 12px;
+      }
+      .detailgrid > .card { min-width: 0; }
+      .peer-events { list-style: none; padding: 0; margin: 16px 0; }
+      .peer-events li { padding: 12px 0; border-bottom: 1px solid var(--line); }
+      .peer-events li:last-child { border-bottom: 0; }
+      .peer-events .mono { display: block; margin: 4px 0; overflow-wrap: anywhere; }
+      .peer-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+      .manage-link { display: inline-block; padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+      .manage-link:hover { border-color: var(--accent); }
+      [hidden] { display: none !important; }
+      .tabs {
+        display: flex;
+        gap: 24px;
+        padding: 0 22px;
+        border-bottom: 1px solid var(--line);
+      }
+      .tabs button {
+        border: 0;
+        border-bottom: 2px solid transparent;
+        padding: 17px 0 14px;
+        background: none;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .tabs button[aria-selected="true"] {
+        color: var(--text);
+        border-bottom-color: var(--accent);
+      }
+      .tablecard {
+        padding: 0;
+        margin-top: 22px;
+        overflow: hidden;
+      }
+      .tabletop {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 16px 22px;
+        gap: 10px;
+      }
+      .search {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--bg);
+        padding: 7px 10px;
+        color: var(--text);
+        max-width: 230px;
+      }
+      .tablescroll {
+        overflow-x: auto;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        white-space: nowrap;
+        text-align: left;
+      }
+      th {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--muted);
+        padding: 11px 22px;
+        border-top: 1px solid var(--line);
+        border-bottom: 1px solid var(--line);
+      }
+      td {
+        padding: 14px 22px;
+        font-size: 12px;
+        border-bottom: 1px solid #232828;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      .emptycell {
+        text-align: center;
+        padding: 40px;
+        color: var(--muted);
+      }
+      .errorbar {
+        display: none;
+        border: 1px solid #724943;
+        background: #2a1f1e;
+        color: var(--red);
+        border-radius: 8px;
+        padding: 12px 16px;
+        margin-bottom: 20px;
+      }
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        gap: 18px;
+        color: var(--muted);
+        font-size: 11px;
+        margin: 24px 0 0;
+      }
+      .toast {
+        position: fixed;
+        bottom: 25px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--text);
+        color: var(--bg);
+        border-radius: 8px;
+        padding: 9px 20px;
+        display: none;
+      }
+      .nobr {
+        white-space: nowrap;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      h2 {
+        font-size: 14px;
+        margin: 0;
+        font-weight: 550;
+      }
+      .spark {
+        color: var(--accent);
+      }
+      @media (max-width: 1220px) {
+        .cards {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .cards > .card:first-child {
+          grid-column: 1 / -1;
+        }
+      }
+      @media (max-width: 900px) {
+        .detailgrid {
+          grid-template-columns: 1fr;
+        }
+        .top,
+        main {
+          padding: 22px;
+        }
+        .heading {
+          align-items: start;
+        }
+        .big {
+          font-size: 29px;
+        }
+      }
+      @media (max-width: 520px) {
+        .top,
+        main {
+          padding: 18px;
+        }
+        .cards {
+          gap: 10px;
+        }
+        .card {
+          padding: 16px;
+        }
+        .big {
+          font-size: 25px;
+        }
+        .heading {
+          display: block;
+        }
+        .updated {
+          margin-top: 10px;
+        }
+        .subbrand {
+          display: none;
+        }
+        .top > .badge {
+          font-size: 10px;
+        }
+        .tabs {
+          gap: 20px;
+        }
+        .footer {
+          display: block;
+        }
+        .tabletop {
+          padding: 12px 16px;
+        }
+        .search {
+          max-width: 160px;
+        }
+        td,
+        th {
+          padding-left: 16px;
+          padding-right: 16px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="top">
+        <div class="brandmark" aria-hidden="true">₿</div>
+        <div>
+          <div class="brand">Zig SoloPool</div>
+          <div class="subbrand">YOUR NODE. YOUR BLOCK.</div>
+        </div>
+        <div class="spacer"></div>
+        <span class="badge" id="network">加载中</span
+        ><span class="badge live" id="status" role="status">正在连接</span>
+      </div>
+    </header>
+    <main>
+      <div class="heading">
+        <div>
+          <h1>独挖控制台</h1>
+          <p>在自己的节点上，为下一个区块工作。</p>
+        </div>
+        <div class="updated" id="updated">等待节点状态</div>
+      </div>
+      <div class="errorbar" id="error" role="alert"></div>
+      <div class="cards">
+        <section class="card">
+          <div class="label">矿池估算算力</div>
+          <div class="big">
+            <span id="hashrate">—</span
+            ><span class="unit" id="hashunit">H/s</span>
+          </div>
+          <div class="hint">基于最近 10 分钟有效 share · 低算力时波动较大</div>
+          <div class="network-summary">
+            <div>
+              <div class="label">全网算力</div>
+              <div class="big"><span id="network-hashrate">—</span><span class="unit" id="network-hashunit">H/s</span></div>
+            </div>
+            <div style="text-align: right">
+              <div class="label">全网难度</div>
+              <div class="big" id="network-difficulty">—</div>
+            </div>
+          </div>
+          <div class="hint" style="margin-top: 6px">近 24 个区块估算，随新区块更新</div>
+        </section>
+        <section class="card">
+          <div class="label">在线矿机</div>
+          <div class="big" id="miners">—</div>
+          <div class="hint">每条授权连接独立计数</div>
+        </section>
+        <section class="card">
+          <div class="label">已确认提交</div>
+          <div class="big">
+            <span id="blocks">—</span><span class="unit">块</span>
+          </div>
+          <div class="hint">Bitcoin Core 已接收</div>
+        </section>
+        <section class="card">
+          <div class="label">最佳 Share 难度</div>
+          <div class="big" id="best">—</div>
+          <div class="hint" id="best-agent">历史最高纪录</div>
+        </section>
+        <section class="card reward-card">
+          <div class="label">当前区块奖励</div>
+          <div class="big reward-value"><span id="reward">—</span><span class="unit">BTC</span></div>
+          <div class="hint" id="reward-hint">等待当前区块模板</div>
+        </section>
+      </div>
+      <section class="card chartcard">
+        <div class="row">
+          <h2>算力趋势</h2>
+          <span class="hint">最近 24 小时 <span class="spark">━</span></span>
+        </div>
+        <div class="chart" id="chart">
+          <svg
+            id="hashrate-chart"
+            viewBox="0 0 1100 190"
+            class="chart-svg"
+            aria-label="算力趋势图"
+            role="img"
+          >
+            <defs>
+              <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#e7b273" stop-opacity=".2" />
+                <stop offset="1" stop-color="#e7b273" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+            <g id="chart-grid" fill="none" stroke="#2b3030" stroke-dasharray="3 6"></g>
+            <g id="chart-y-axis" fill="#929f9c" text-anchor="end"></g>
+            <path id="area" fill="url(#fill)" />
+            <path
+              id="line"
+              fill="none"
+              stroke="#e7b273"
+              stroke-width="2"
+              vector-effect="non-scaling-stroke"
+            />
+            <g id="chart-x-axis" fill="#929f9c" text-anchor="middle"></g>
+          </svg>
+          <div class="emptychart" id="emptychart">
+            连接矿机后开始积累算力数据
+          </div>
+        </div>
+      </section>
+      <div class="detailgrid">
+        <section class="card">
+          <h2>当前作业</h2>
+          <div class="keyvalue">
+            <span>挖矿高度</span><span id="height">-</span>
+            <span>作业 / 来源</span><span id="job">-</span>
+            <span>交易数量</span><span id="transactions">-</span>
+            <span>Share 接受率</span><span id="acceptance">-</span>
+            <span>运行时间</span><span id="uptime">-</span>
+          </div>
+          <div class="row" style="margin-top: 22px">
+            <h2>24 小时最佳 Share 难度</h2>
+            <span class="hint">每柱 30 分钟 · diff</span>
+          </div>
+          <div class="best-share-chart">
+            <svg id="best-share-svg" viewBox="0 0 1100 190" role="img" aria-label="最近 24 小时每半小时最高 Share 难度柱状图">
+              <g id="best-share-grid" fill="none" stroke="#2b3030" stroke-dasharray="3 6"></g>
+              <g id="best-share-axis" fill="#929f9c" font-size="13" text-anchor="end"></g>
+              <g id="best-share-bars" fill="#35a85b"></g>
+            </svg>
+          </div>
+          <div class="axisticks" style="justify-content: center">
+            <span>最近 24 小时</span>
+          </div>
+        </section>
+        <section class="card" aria-labelledby="p2p-title">
+          <div class="row">
+            <h2 id="p2p-title">P2P 新区块动态</h2>
+            <span class="hint" id="p2p-status">正在连接</span>
+          </div>
+          <ol class="peer-events" id="p2p-events" aria-label="最近收到的区块播报"></ol>
+          <div class="hint" id="p2p-empty" role="status">等待新区块播报</div>
+          <div class="peer-footer">
+            <span class="hint">按首次接收时间排列 · 每 10 秒更新</span>
+            <a class="manage-link" id="management-link" href="/p2p-fast-peers" hidden>管理 P2P 节点 →</a>
+            <span class="hint" id="management-disabled" hidden>管理入口未启用</span>
+          </div>
+        </section>
+      </div>
+      <section class="card tablecard">
+        <div class="tabs" role="tablist">
+          <button role="tab" aria-selected="true" data-tab="workers">
+            矿机</button
+          ><button role="tab" aria-selected="false" data-tab="shares">
+            最近 Share</button
+          ><button role="tab" aria-selected="false" data-tab="blocks">
+            区块记录
+          </button>
+        </div>
+        <div class="tabletop">
+          <span class="hint" id="count">—</span
+          ><input
+            class="search"
+            type="search"
+            id="search"
+            aria-label="筛选记录"
+            placeholder="搜索矿机或哈希"
+          />
+        </div>
+        <div class="tablescroll">
+          <table>
+            <thead id="thead"></thead>
+            <tbody id="tbody"></tbody>
+          </table>
+        </div>
+      </section>
+      <div class="footer">
+        <span>Zig SoloPool · 单独挖矿 · Stratum V1</span>
+        <span>Share 不代表出块收益，区块须由 Bitcoin Core 验证接收。</span>
+      </div>
+    </main>
+    <div class="toast" id="toast" role="status"></div>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      let state = { workers: [], shares: [], blocks: [] },
+        tab = "workers",
+        trendPoints = [],
+        bestSharePoints = [];
+      const svgNamespace = "http://www.w3.org/2000/svg";
+      const number = (n) => {
+        const value = Number(n || 0);
+        return value > 0 && value < 0.01 ? value.toExponential(2) : value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+      };
+      function scaled(n, units, base = 1000) {
+        let i = 0;
+        while (n >= base && i < units.length - 1) {
+          n /= base;
+          i++;
+        }
+        return [number(n), units[i]];
+      }
+      function diff(n) {
+        const value = Number(n || 0);
+        if (value <= 0) return "0H";
+        return scaled(value, ["H", "K", "M", "G", "T", "P", "E", "Z"])
+          .join("");
+      }
+      function btcFromSatoshis(value) {
+        const satoshis = BigInt(value);
+        const whole = satoshis / 100000000n;
+        const fraction = String(satoshis % 100000000n).padStart(8, "0");
+        return `${whole}.${fraction}`;
+      }
+      function rate(n) {
+        return scaled(Number(n || 0), [
+          "H/s",
+          "KH/s",
+          "MH/s",
+          "GH/s",
+          "TH/s",
+          "PH/s",
+          "EH/s",
+          "ZH/s",
+        ]).join(" ");
+      }
+      function time(ms) {
+        return ms
+          ? new Date(ms).toLocaleString("zh-CN", { hour12: false })
+          : "—";
+      }
+      function short(s) {
+        return s ? s.slice(0, 14) + "…" + s.slice(-8) : "—";
+      }
+      function uptime(s) {
+        const d = Math.floor(s / 86400);
+        return (
+          (d ? d + "天 " : "") +
+          Math.floor((s % 86400) / 3600) +
+          "小时 " +
+          Math.floor((s % 3600) / 60) +
+          "分"
+        );
+      }
+      function text(id, value) {
+        $(id).textContent = value;
+      }
+      async function api(path) {
+        const r = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+        if (!r.ok) throw Error("请求失败：" + path + " (" + r.status + ")");
+        return r.json();
+      }
+      function toast(message) {
+        text("toast", message);
+        $("toast").style.display = "block";
+        setTimeout(() => ($("toast").style.display = "none"), 2000);
+      }
+      function svgNode(name, attributes = {}) {
+        const element = document.createElementNS(svgNamespace, name);
+        for (const [key, value] of Object.entries(attributes)) {
+          element.setAttribute(key, String(value));
+        }
+        return element;
+      }
+      function svgSize(element) {
+        const width = Math.max(1, element.clientWidth);
+        const height = Math.max(1, element.clientHeight);
+        element.setAttribute("viewBox", `0 0 ${width} ${height}`);
+        return { width, height };
+      }
+      function niceStep(maximum) {
+        const rawStep = maximum > 0 ? maximum / 4 : 1;
+        const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
+        const fraction = rawStep / magnitude;
+        const multiplier = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
+        return multiplier * magnitude;
+      }
+      function rateAxis(value, maximum) {
+        const units = ["H/s", "KH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s", "ZH/s"];
+        let divisor = 1;
+        let unitIndex = 0;
+        while (maximum / divisor >= 1000 && unitIndex < units.length - 1) {
+          divisor *= 1000;
+          unitIndex++;
+        }
+        return `${number(value / divisor)} ${units[unitIndex]}`;
+      }
+      function chart(points) {
+        trendPoints = points;
+        const svg = $("hashrate-chart"),
+          grid = $("chart-grid"),
+          yAxis = $("chart-y-axis"),
+          xAxis = $("chart-x-axis"),
+          { width, height } = svgSize(svg),
+          plotLeft = 78,
+          plotRight = width - 12,
+          plotTop = 12,
+          plotBottom = height - 30,
+          plotHeight = plotBottom - plotTop,
+          now = Date.now(),
+          day = 24 * 60 * 60 * 1000,
+          start = now - day;
+        points = points
+          .filter((point) => point.time >= start && point.time <= now && Number.isFinite(Number(point.hashrate)))
+          .sort((left, right) => left.time - right.time);
+        $("emptychart").style.display = points.some((point) => point.hashrate > 0) ? "none" : "grid";
+        grid.replaceChildren();
+        yAxis.replaceChildren();
+        xAxis.replaceChildren();
+
+        const maximum = Math.max(...points.map((point) => Math.max(0, Number(point.hashrate) || 0)), 0),
+          step = niceStep(maximum),
+          axisMaximum = Math.max(step, Math.ceil(maximum / step) * step),
+          tickCount = Math.round(axisMaximum / step),
+          plotWidth = plotRight - plotLeft;
+        for (let index = 0; index <= tickCount; index++) {
+          const value = index * step,
+            y = plotBottom - (value / axisMaximum) * plotHeight,
+            line = svgNode("path", { d: `M${plotLeft} ${y}H${plotRight}` }),
+            label = svgNode("text", { x: plotLeft - 8, y: y + 4 });
+          label.textContent = rateAxis(value, axisMaximum);
+          grid.append(line);
+          yAxis.append(label);
+        }
+        for (let index = 0; index <= 4; index++) {
+          const timestamp = start + (day * index) / 4,
+            x = plotLeft + (plotWidth * index) / 4,
+            line = svgNode("path", { d: `M${x} ${plotTop}V${plotBottom}` }),
+            label = svgNode("text", {
+              x,
+              y: height - 8,
+              "text-anchor": index === 0 ? "start" : index === 4 ? "end" : "middle",
+            });
+          label.textContent = new Date(timestamp).toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          });
+          grid.append(line);
+          xAxis.append(label);
+        }
+
+        const coordinates = points.map((point) => ({
+          x: plotLeft + ((point.time - start) / day) * plotWidth,
+          y: plotBottom - (Math.max(0, Number(point.hashrate) || 0) / axisMaximum) * plotHeight,
+        }));
+        const path = coordinates
+          .map((point, index) => `${index === 0 ? "M" : "L"}${point.x.toFixed(2)} ${point.y.toFixed(2)}`)
+          .join(" ");
+        $("line").setAttribute("d", path);
+        $("area").setAttribute(
+          "d",
+          coordinates.length
+            ? `${path} L${coordinates.at(-1).x.toFixed(2)} ${plotBottom} L${coordinates[0].x.toFixed(2)} ${plotBottom}Z`
+            : "",
+        );
+      }
+      function bestShareChart(points) {
+        bestSharePoints = points;
+        const svg = $("best-share-svg"),
+          bars = $("best-share-bars"),
+          grid = $("best-share-grid"),
+          axis = $("best-share-axis"),
+          { width, height } = svgSize(svg),
+          plotLeft = 78,
+          plotRight = width - 12,
+          plotTop = 12,
+          plotBottom = height - 12,
+          plotHeight = plotBottom - plotTop,
+          values = points.map((point) => Math.max(0, Number(point.difficulty) || 0)),
+          maximum = Math.max(...values, 0),
+          topExponent = maximum > 0 ? Math.ceil(Math.log10(maximum)) : 0,
+          axisMaximum = Math.pow(10, topExponent),
+          logBase = Math.pow(10, topExponent - 4),
+          maxLog = Math.log1p(axisMaximum / logBase);
+        bars.replaceChildren();
+        grid.replaceChildren();
+        axis.replaceChildren();
+        const ticks = [0];
+        if (maximum > 0) {
+          for (let exponent = topExponent - 4; exponent <= topExponent; exponent++) {
+            ticks.push(Math.pow(10, exponent));
+          }
+        } else {
+          ticks.push(1);
+        }
+        for (const value of ticks) {
+          const fraction = Math.log1p(value / logBase) / maxLog,
+            y = plotBottom - plotHeight * fraction,
+            line = svgNode("path", { d: `M${plotLeft} ${y}H${plotRight}` }),
+            label = svgNode("text", { x: plotLeft - 8, y: y + 4 });
+          grid.append(line);
+          label.textContent = diff(value);
+          axis.append(label);
+        }
+        const slotWidth = (plotRight - plotLeft) / Math.max(points.length, 1),
+          barWidth = Math.max(1, slotWidth * 0.68);
+        points.forEach((point, index) => {
+          const value = values[index],
+            barHeight = value > 0 ? (Math.log1p(value / logBase) / maxLog) * plotHeight : 0,
+            x = plotLeft + index * slotWidth + (slotWidth - barWidth) / 2,
+            y = plotBottom - barHeight,
+            bar = svgNode("rect", {
+              x: x.toFixed(2),
+              y: y.toFixed(2),
+              width: barWidth.toFixed(2),
+              height: Math.max(barHeight, value > 0 ? 1 : 0).toFixed(2),
+            }),
+            title = svgNode("title");
+          title.textContent = `${new Date(point.time).toLocaleString("zh-CN", { hour12: false })} · Best share: ${diff(value)}`;
+          bar.append(title);
+          bars.append(bar);
+        });
+      }
+      const chartResizeObserver = new ResizeObserver(() => {
+        chart(trendPoints);
+        bestShareChart(bestSharePoints);
+      });
+      chartResizeObserver.observe($("chart"));
+      chartResizeObserver.observe(document.querySelector(".best-share-chart"));
+      function minerIdentity(row) {
+        const agent = row.userAgent || "Unknown";
+        return row.extranonce1 ? agent + " · en1=" + row.extranonce1 : agent;
+      }
+      function render() {
+        const q = $("search").value.toLowerCase(),
+          data = state[tab].filter((x) =>
+            JSON.stringify(x).toLowerCase().includes(q),
+          );
+        const columns =
+          tab === "workers"
+            ? [
+                "矿机 / 软件",
+                "算力估算",
+                "当前难度",
+                "有效 / 拒绝",
+                "最佳难度",
+                "最近活动",
+              ]
+            : tab === "shares"
+              ? ["矿机", "哈希", "实际难度", "分配难度", "结果", "时间"]
+              : ["高度", "区块哈希", "发现矿机", "节点结果", "时间"];
+        $("thead").replaceChildren();
+        const head = document.createElement("tr");
+        for (const label of columns) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          head.append(th);
+        }
+        $("thead").append(head);
+        $("tbody").replaceChildren();
+        text("count", data.length + " 条记录");
+        if (!data.length) {
+          const row = document.createElement("tr"),
+            cell = document.createElement("td");
+          cell.colSpan = columns.length;
+          cell.className = "emptycell";
+          cell.textContent =
+            tab === "workers"
+              ? "等待矿机连接"
+              : tab === "shares"
+                ? "尚无有效 Share"
+                : "尚未发现区块";
+          row.append(cell);
+          $("tbody").append(row);
+          return;
+        }
+        for (const r of data) {
+          const row = document.createElement("tr"),
+            cells =
+              tab === "workers"
+                ? [
+                    minerIdentity(r),
+                    rate(r.hashRate),
+                    diff(r.difficulty),
+                    number(r.accepted) + " / " + number(r.rejected),
+                    diff(r.bestDifficulty),
+                    time(r.lastSeen),
+                  ]
+                : tab === "shares"
+                  ? [
+                      minerIdentity(r),
+                      short(r.hash),
+                      diff(r.difficulty),
+                      diff(r.assignedDifficulty),
+                      r.isBlock ? "区块候选" : "有效",
+                      time(r.timestampMs),
+                    ]
+                  : [
+                      number(r.height),
+                      short(r.hash),
+                      minerIdentity(r),
+                      r.accepted ? "已接收" : r.result,
+                      time(r.timestampMs),
+                    ];
+          cells.forEach((value, i) => {
+            const td = document.createElement("td");
+            td.textContent = value;
+            if ((tab === "shares" || tab === "blocks") && i === 1) {
+              td.className = "mono";
+              td.title = r.hash;
+            }
+            row.append(td);
+          });
+          $("tbody").append(row);
+        }
+      }
+      document.querySelectorAll("[data-tab]").forEach(
+        (b) =>
+          (b.onclick = () => {
+            tab = b.dataset.tab;
+            document
+              .querySelectorAll("[data-tab]")
+              .forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+            render();
+          }),
+      );
+      $("search").oninput = render;
+      let peersLoading = false;
+      async function refreshPeers() {
+        if (peersLoading) return;
+        peersLoading = true;
+        try {
+          const { status, events } = await api("/api/p2p/activity");
+          text("p2p-status", status.enabled ? `${status.connectedPeers} / ${status.totalPeers} 在线` : "P2P 已停用");
+          $("p2p-events").replaceChildren();
+          for (const event of events.slice(0, 4)) {
+            const item = document.createElement("li");
+            const heading = document.createElement("div");
+            heading.className = "row hint";
+            const peer = document.createElement("span");
+            peer.textContent = event.peer || "Peer " + event.peerId;
+            const received = document.createElement("time");
+            received.dateTime = new Date(event.timestampMs).toISOString();
+            received.textContent = time(event.timestampMs);
+            heading.append(peer, received);
+            const hash = document.createElement("span");
+            hash.className = "mono";
+            hash.textContent = short(event.hash);
+            hash.title = event.hash;
+            const detail = document.createElement("div");
+            detail.className = "hint" + (event.confirmed ? " positive" : "");
+            detail.textContent = "高度 " + number(event.height) + " · " + (event.confirmed ? "Core 已确认" : event.fast ? "已发布快速作业" : "已接收播报");
+            item.append(heading, hash, detail);
+            $("p2p-events").append(item);
+          }
+          $("p2p-empty").hidden = events.length > 0;
+          text("p2p-empty", status.enabled ? "等待新区块播报" : "启用 P2P 后显示新区块动态");
+          $("p2p-status").className = "hint" + (status.healthy ? "" : " bad");
+        } catch {
+          text("p2p-status", "连接中断");
+          $("p2p-status").className = "hint bad";
+          $("p2p-empty").hidden = false;
+          text("p2p-empty", "动态暂不可用，正在自动重连");
+        } finally { peersLoading = false; }
+      }
+      let loading = false;
+      async function refresh() {
+        if (loading) return;
+        loading = true;
+        try {
+          const [s, workers, shares, blocks, points, bestShares, config] = await Promise.all(
+            [
+              "/api/stats",
+              "/api/workers",
+              "/api/shares",
+              "/api/blocks",
+              "/api/info/chart",
+              "/api/info/best-share-chart",
+              "/api/config",
+            ].map(api),
+          );
+          state = { workers, shares, blocks };
+          text("network", config.network.toUpperCase());
+          $("management-link").hidden = !config.managementPath;
+          $("management-disabled").hidden = Boolean(config.managementPath);
+          const h = scaled(s.hashrate, [
+            "H/s",
+            "KH/s",
+            "MH/s",
+            "GH/s",
+            "TH/s",
+            "PH/s",
+            "EH/s",
+            "ZH/s",
+          ]);
+          text("hashrate", h[0]);
+          text("hashunit", h[1]);
+          const networkHashrate = Number.isFinite(s.networkHashRate) && s.networkHashRate >= 0
+            ? scaled(s.networkHashRate, [
+                "H/s",
+                "KH/s",
+                "MH/s",
+                "GH/s",
+                "TH/s",
+                "PH/s",
+                "EH/s",
+                "ZH/s",
+              ])
+            : ["—", "H/s"];
+          text("network-hashrate", networkHashrate[0]);
+          text("network-hashunit", networkHashrate[1]);
+          text("network-difficulty", diff(s.job.networkDifficulty));
+          const rewardAvailable = typeof s.job.rewardSatoshis === "number" &&
+            Number.isSafeInteger(s.job.rewardSatoshis) && s.job.rewardSatoshis >= 0;
+          text("reward", rewardAvailable ? btcFromSatoshis(s.job.rewardSatoshis) : "—");
+          text("reward-hint", s.job.fast ? "快速作业暂按区块补贴估算" : "当前模板奖励，含预计手续费");
+          text("miners", s.connections);
+          text("blocks", s.totals.blocks_accepted);
+          text("best", diff(s.totals.best_difficulty));
+          text("best-agent", s.bestShareUserAgent ? `历史最高纪录 · ${s.bestShareUserAgent}` : "历史最高纪录");
+          text("height", number(s.job.height));
+          text(
+            "job",
+            s.job.jobId.toString(16) +
+              " / " +
+              (s.job.fast ? "P2P 快速" : "Bitcoin Core"),
+          );
+          text("transactions", number(s.job.transactions));
+          const all = s.totals.accepted + s.totals.rejected;
+          text(
+            "acceptance",
+            all ? ((s.totals.accepted / all) * 100).toFixed(2) + "%" : "—",
+          );
+          text("uptime", uptime(s.uptime));
+          text("status", s.ready ? "运行正常" : "等待节点");
+          $("status").className = "badge live" + (s.ready ? "" : " bad");
+          text(
+            "updated",
+            "更新于 " +
+              new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          );
+          $("error").style.display = "none";
+          chart(points);
+          bestShareChart(bestShares);
+          render();
+        } catch (e) {
+          text("status", "连接中断");
+          $("status").className = "badge live bad";
+          text("error", e.message + "，正在自动重连。");
+          $("error").style.display = "block";
+        } finally {
+          loading = false;
+        }
+      }
+      refresh();
+      refreshPeers();
+      setInterval(refresh, 10000);
+      setInterval(refreshPeers, 10000);
+    </script>
+  </body>
+</html>
