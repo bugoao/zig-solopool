@@ -7,6 +7,7 @@ import http.cookiejar
 import json
 import os
 import re
+import socket
 from pathlib import Path
 from queue import Empty, Queue
 import statistics
@@ -387,17 +388,22 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked)
         fast_events = [e for e in public("/api/p2p/activity")["events"] if e["hash"] == fast_hash]
         assert len(fast_events) == 1 and fast_events[0]["fast"] and not fast_events[0]["confirmed"]
         fake_peer.send("cmpctblock", fast_header + bytes(8) + b"\x00\x01\x00" + witness_coinbase(cb))
-        def non_fast_job():
+        time.sleep(1.1)
+        still_fast = public("/api/stats")["job"]
+        assert still_fast["fast"] and still_fast["jobId"] == int(fast_job[0], 16), still_fast
+        assert rpc("submitblock", (fast_header + b"\x01" + witness_coinbase(cb)).hex()) is None
+        until(lambda: rpc("getbestblockhash") == fast_hash, description="Core confirms active P2P fast work")
+        def authoritative_job():
             snapshot = public("/api/stats")["job"]
             return snapshot if not snapshot["fast"] else None
-        fallback = until(non_fast_job, description="fast timeout fallback")
-        assert fallback["height"] == rpc("getblockcount") + 1
+        full = until(authoritative_job, description="authoritative GBT replaces confirmed fast work")
+        assert full["height"] == rpc("getblockcount") + 1
         events = public("/api/p2p/activity")["events"]
         assert invalid_hash not in [e["hash"] for e in events]
-        assert len([e for e in events if e["hash"] == fast_hash]) == 1
-        checked("p2p_headers_fast_job_dedup_invalid_pow_and_timeout", {"hash": fast_hash, "fallbackHeight": fallback["height"], "headers_to_stratum_job_ms": round(fast_job_latency_ms, 3)})
+        assert len([e for e in events if e["hash"] == fast_hash and e["confirmed"]]) == 1
+        checked("p2p_fast_job_remains_live_until_authoritative_gbt", {"hash": fast_hash, "height": full["height"], "headers_to_stratum_job_ms": round(fast_job_latency_ms, 3)})
 
-        current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
+        current = miner.wait_job(previous_hash=fast_hash, job_id=public("/api/stats")["job"]["jobId"])
         _, takeover_hash, cb, takeover_header = miner.solve(current, extra_seed=12)
         short_ids = b"\xfd" + struct.pack("<H", 6000) + bytes(6000 * 6)
         compact = takeover_header + bytes(8) + short_ids + b"\x01\x00" + witness_coinbase(cb)
@@ -417,7 +423,7 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked)
         checked("p2p_compact_header_publishes_before_body_drain_and_gbt_takes_over", {"hash": takeover_hash, "header_to_job_ms": round(compact_header_job_latency_ms, 3)})
 
         full = miner.wait_job(previous_hash=takeover_hash, job_id=int(takeover_job[0], 16) + 1)
-        assert full[8] is True, full
+        assert full[8] is False, full
         assert miner.request("mining.submit", late_share)["error"][0] == 21
         receipt = miner.request("mining.submit", child)
         assert receipt["result"] is True, receipt
@@ -451,6 +457,9 @@ def check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked):
         assert int(strict_hash, 16) <= capped_share_target(strict, strict_job)
         assert strict.request("mining.submit", solution)["result"] is True
         until(lambda: rpc("getbestblockhash") == strict_hash, description="network block at capped difficulty")
+        until(lambda: not public("/api/stats")["job"]["fast"] and
+              public("/api/stats")["job"]["height"] == rpc("getblockcount") + 1,
+              description="authoritative template for the block to be invalidated")
     checked("stale_assignment_low_difficulty_and_network_block_at_capped_share_target")
     rpc("invalidateblock", strict_hash)
     rollback_tip = rpc("getbestblockhash")
@@ -461,7 +470,6 @@ def check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked):
     current = miner.wait_job(previous_hash=strict_hash, job_id=public("/api/stats")["job"]["jobId"])
     checked("real_core_reorg_rollback_and_branch_restoration")
 
-    silent_fields, _, _, _ = miner.solve(current, extra_seed=22, want_block=False)
     before_outage = public("/api/stats")["job"]["jobId"]
     proxy.reject_templates.set()
     proxy.disconnect_longpolls()
@@ -471,10 +479,25 @@ def check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked):
         raise AssertionError("Readiness remained successful during RPC outage")
     except urllib.error.HTTPError as error:
         assert error.code == 503
-    until(lambda: (miner.request("mining.submit", silent_fields).get("error") or [None])[0] == 21, description="RPC grace expires old assignments")
+    until(lambda: miner_disconnected(miner), description="RPC grace disconnects the miner")
     proxy.reject_templates.clear()
     until(lambda: public("/api/stats")["ready"] and public("/api/stats")["job"]["jobId"] != before_outage, description="RPC availability and fresh assignments restored")
-    checked("rpc_failure_grace_stops_expired_work_and_recovers")
+    recovered, job = pool.miner("rpc-recovered.worker", timeout=90)
+    assert job[8] is True and int(job[0], 16) != before_outage, job
+    checked("rpc_failure_grace_disconnects_miners_and_recovery_requires_fresh_authorization")
+    return recovered
+
+
+def miner_disconnected(miner):
+    miner.socket.settimeout(0.1)
+    try:
+        while miner.socket.recv(65536):
+            pass
+        return True
+    except socket.timeout:
+        return False
+    except OSError:
+        return True
 
 
 def queue_pending_block(pool, core, proxy, miner, checked):
@@ -514,7 +537,7 @@ def run(args):
 
             config = core.config()
             config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", failure_grace_ms=500,
-                                     p2p_fast_job_timeout_ms=5000, zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
+                                     p2p_fast_job_timeout_ms=750, zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
                                      p2p_fast_peer=f"127.0.0.1:{core.p2p_port}")
             config["stratum"].update(extranonce1_size=4, extranonce2_size=8, idle_timeout_secs=180, max_connections=1,
                                      public_url="stratum+tcp://private-pool.example.invalid:3333")
@@ -543,7 +566,8 @@ def run(args):
                 check_retarget(pool, proxy, checked)
                 stale_fields = check_mining(pool, core, miner, args.benchmark_shares, evidence)
                 check_peer_notifications(pool, core, miner, manage, peer_rows[0]["peerId"], proxy, checked)
-                check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked)
+                miner = check_rpc_recovery(pool, core, miner, proxy, stale_fields, checked)
+                resources.callback(miner.close)
 
                 # Management mutations must persist independently of configured peers.
                 manual = f"127.0.0.1:{available_port()}"

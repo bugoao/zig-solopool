@@ -143,6 +143,10 @@ pub const Server = struct {
                 rt.close(stream);
                 break;
             }
+            if (s.engine.rpcGraceExpired()) {
+                rt.close(stream);
+                continue;
+            }
             s.acceptClient(stream) catch |err| {
                 rt.close(stream);
                 if (err != error.ConnectionLimitReached) rt.warn("Stratum connection failed", .{ .peer = stream.socket.address, .reason = @errorName(err) });
@@ -178,6 +182,7 @@ pub const Server = struct {
         s.mutex.lock();
         defer s.mutex.unlock();
         if (!s.listening.load(.acquire)) return error.ServerStopping;
+        if (s.engine.rpcGraceExpired()) return error.RpcUnavailable;
         try s.ensureClientCapacity();
         try rt.tcpNoDelay(stream);
         try net.nonblocking(stream);
@@ -250,6 +255,7 @@ pub const Server = struct {
             var runnable = false;
             for (snapshot.items) |c| {
                 if (maintain and !c.closed.load(.acquire)) {
+                    if (s.engine.rpcGraceExpired()) c.stop("RpcUnavailable");
                     c.maintenance();
                     if (!c.authorized and s.config.stratum.idle_timeout_secs != 0 and now - c.started > @as(i64, s.config.stratum.idle_timeout_secs) * 1000) c.stop("AuthorizationTimeout");
                 }
@@ -648,7 +654,15 @@ const Client = struct {
             c.seen_prune_keys.clearRetainingCapacity();
             c.seen_prune_pending = false;
         }
-        c.assignments.appendAssumeCapacity(.{ .id = id, .generation = generation, .job = j.retain(), .diff = diff, .target = target, .mask = mask });
+        c.assignments.appendAssumeCapacity(.{
+            .id = id,
+            .generation = generation,
+            .job = j.retain(),
+            .diff = diff,
+            .target = target,
+            .mask = mask,
+            .expires = std.math.maxInt(i64),
+        });
         c.generation = generation;
         c.rotate_requested = false;
         c.diff = diff;
@@ -665,8 +679,15 @@ const Client = struct {
         c.last_template = sent.publication;
         for (c.assignments.items) |*a| {
             if (a.id != sent.id) {
-                const grace = if (sent.clean) c.server.config.stratum.late_share_grace_ms else @as(i64, c.server.config.runtime.retired_job_max_age_secs) * 1000;
-                a.expires = if (sent.mask_changed) 0 else @min(a.expires, rt.mono() + grace);
+                if (sent.mask_changed) {
+                    a.expires = 0;
+                } else if (!a.job.fast) {
+                    const grace = if (sent.clean)
+                        c.server.config.stratum.late_share_grace_ms
+                    else
+                        @as(i64, c.server.config.runtime.retired_job_max_age_secs) * 1000;
+                    a.expires = @min(a.expires, rt.mono() + grace);
+                }
             }
         }
         c.mutex.unlock();

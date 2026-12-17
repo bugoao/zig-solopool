@@ -28,7 +28,7 @@ pub const Config = struct {
         failure_grace_ms: u32 = 30000,
         zmq_block_urls: []const []const u8 = &.{},
         p2p_fast_peer: ?[]const u8 = null,
-        p2p_fast_job_timeout_ms: u32 = 5000,
+        p2p_fast_job_timeout_ms: u32 = 30000,
     } = .{},
     coinbase: struct { address: []const u8 = "", message: []const u8 = "ZigSolo", segwit_commitment: bool = true } = .{},
     difficulty: Difficulty = .{},
@@ -50,7 +50,7 @@ pub const Config = struct {
         if (c.stratum.clean_broadcast_timeout_ms < 100 or c.stratum.clean_broadcast_timeout_ms > 30000 or c.stratum.late_share_grace_ms > 30000 or c.stratum.listen_port == 0 or (c.api.enabled and c.api.listen_port == 0)) return error.InvalidStratumLimits;
         _ = try addr.decode(c.coinbase.address, n);
         if (c.coinbase.message.len > 80 or c.runtime.keep_old_jobs > 64 or c.runtime.max_retired_jobs < 1 or c.runtime.max_retired_jobs > 64 or c.runtime.max_share_keys < 64 or c.runtime.max_share_keys > 1048576 or c.runtime.max_pending_blocks < 1 or c.runtime.max_pending_blocks > 4096) return error.InvalidRuntimeLimits;
-        if (c.bitcoind.rpc_timeout_ms < 100 or c.bitcoind.rpc_timeout_ms > 120000 or c.bitcoind.failure_grace_ms > 120000 or c.bitcoind.p2p_fast_job_timeout_ms < 100 or c.bitcoind.p2p_fast_job_timeout_ms > 30000) return error.InvalidRpcLimits;
+        if (c.bitcoind.rpc_timeout_ms < 100 or c.bitcoind.rpc_timeout_ms > 120000 or c.bitcoind.failure_grace_ms > 120000 or c.bitcoind.p2p_fast_job_timeout_ms < 100 or c.bitcoind.p2p_fast_job_timeout_ms > 90000) return error.InvalidRpcLimits;
         if (c.runtime.retired_job_max_age_secs < 1 or c.runtime.retired_job_max_age_secs > 300 or c.runtime.stats_interval_secs < 1 or c.runtime.max_retained_transaction_bytes > 17179869184) return error.InvalidRuntimeLimits;
         try c.difficulty.validate();
         if (c.api.public_origin) |origin| _ = @import("http_origin.zig").Origin.parse(origin) catch return error.InvalidPublicOrigin;

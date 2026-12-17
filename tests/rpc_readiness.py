@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -105,6 +106,8 @@ def check_template_race(core, pool, proxy, publisher, gate, evidence):
             if winner == "zmq_hashblock":
                 wait_for_log(pool, offset, "template_refresh_skipped", "source=longpoll", "reason=identical_applied_gbt")
                 assert guard_calls(proxy) == before
+            else:
+                wait_for_log(pool, offset, "template_response_superseded", "source=zmq_hashblock")
         until(lambda: proxy.call_count("getblocktemplate", longpoll=True) > previous and bool(proxy.longpoll_connections),
               description="longpoll rearmed after race")
 
@@ -131,6 +134,23 @@ def check_template_race(core, pool, proxy, publisher, gate, evidence):
     evidence.check("longpoll_published_during_zmq_guard_skips_followup_gbt")
 
 
+def check_invalidated_longpoll(core, pool, proxy, gate, evidence):
+    until(lambda: bool(proxy.longpoll_connections), description="armed Longpoll before reorg")
+    with gate.hold("getblocktemplate", longpoll=True) as stale:
+        block = core.rpc("generatetoaddress", 1, core.payout)[0]
+        assert stale.arrived.wait(5) and stale.result["previousblockhash"] == block
+        core.rpc("invalidateblock", block)
+        before = pool.get("/api/stats")["job"]["jobId"]
+        offset = (pool.directory / "pool.log").stat().st_size
+        stale.release.set()
+        wait_for_log(pool, offset, "template_refresh_skipped", "source=longpoll", "reason=gbt_tip_superseded")
+        assert pool.get("/api/stats")["job"]["jobId"] == before
+    core.rpc("reconsiderblock", block)
+    until(lambda: pool.get("/api/stats")["job"]["height"] == stale.result["height"],
+          description="authoritative GBT after restoring the invalidated block")
+    evidence.check("delayed_longpoll_cannot_publish_a_core_invalidated_parent")
+
+
 def check_same_tip_update(core, pool, proxy, publisher, gate, evidence):
     until(lambda: bool(proxy.longpoll_connections), description="armed longpoll before transaction update")
     offset = (pool.directory / "pool.log").stat().st_size
@@ -154,7 +174,8 @@ def check_same_tip_update(core, pool, proxy, publisher, gate, evidence):
         before = guard_calls(proxy)
         longpoll.release.set()
         wait_for_log(pool, offset, "template update", "source=longpoll", "txs=1 ")
-        assert guard_calls(proxy) == tuple(count + 1 for count in before)
+        # The chain guard and the final parent check both read blockchaininfo.
+        assert guard_calls(proxy) == (before[0] + 2, before[1] + 1)
     evidence.check("same_tip_longpoll_with_changed_transactions_validates_and_publishes")
 
 
@@ -225,6 +246,35 @@ def check_transport_recovery(core, pool, proxy, publisher, gate, evidence):
     evidence.check("repeated_eofs_and_disconnected_longpoll_warn_and_recover")
 
 
+def check_longpoll_wins_recovery(core, pool, proxy, publisher, gate, evidence):
+    miner, old_job = pool.miner("readiness.short-outage")
+    try:
+        until(lambda: bool(proxy.longpoll_connections), description="armed Longpoll before short outage")
+        previous = proxy.call_count("getblocktemplate", longpoll=True)
+        offset = (pool.directory / "pool.log").stat().st_size
+        with gate.hold("getblocktemplate") as direct, gate.hold("getblocktemplate", longpoll=True) as longpoll:
+            proxy.disconnect_longpolls()
+            assert direct.arrived.wait(4), "fresh ordinary GBT was not requested"
+            assert readiness(pool)[0] == 503
+            until(lambda: proxy.call_count("getblocktemplate", longpoll=True) > previous and
+                  bool(proxy.longpoll_connections), description="fresh Longpoll rearmed during outage")
+            block = core.rpc("generatetoaddress", 1, core.payout)[0]
+            publisher.publish(bytes.fromhex(block))
+            assert longpoll.arrived.wait(4) and longpoll.result["previousblockhash"] == block
+            direct.result = longpoll.result
+            longpoll.release.set()
+            wait_for_log(pool, offset, "new block", "source=longpoll", "clean_jobs=true")
+            fresh = miner.wait_job(previous_hash=block)
+            assert fresh[8] is True and fresh[0] != old_job[0], fresh
+            assert readiness(pool)[0] == 200
+            direct.release.set()
+            wait_for_log(pool, offset, "template_response_superseded", "source=event")
+            assert pool.get("/api/stats")["job"]["jobId"] == int(fresh[0], 16)
+    finally:
+        miner.close()
+    evidence.check("fresh_longpoll_wins_short_rpc_recovery_and_duplicate_gbt_does_not_republish")
+
+
 def run(args):
     evidence = Evidence("rpc-readiness", args.pool)
     core = pool = proxy = publisher = gate = None
@@ -237,8 +287,8 @@ def run(args):
         publisher = EventPublisher()
         config = core.config()
         config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}",
-                                  rpc_timeout_ms=5000, failure_grace_ms=500, zmq_block_urls=[publisher.url])
-        pool = Pool(args.pool, evidence.directory / "pool", config, duration=60)
+                                  rpc_timeout_ms=5000, failure_grace_ms=2400, zmq_block_urls=[publisher.url])
+        pool = Pool(args.pool, evidence.directory / "pool", config, duration=90)
         assert publisher.ready.wait(5), "controlled ZMQ publisher not connected"
         until(lambda: proxy.call_count("getnetworkhashps") > 0, description="initial network hashrate RPC")
         stats = pool.get("/api/stats")
@@ -256,11 +306,12 @@ def run(args):
         check_submitold(core, pool, proxy, publisher, gate, evidence)
         check_same_tip_update(core, pool, proxy, publisher, gate, evidence)
         check_transport_recovery(core, pool, proxy, publisher, gate, evidence)
+        check_longpoll_wins_recovery(core, pool, proxy, publisher, gate, evidence)
+        check_invalidated_longpoll(core, pool, proxy, gate, evidence)
 
         for source in ("longpoll", "event"):
-            miner, job = pool.miner("readiness." + source)
+            miner, _ = pool.miner("readiness." + source)
             try:
-                fields, _, _, _ = miner.solve(job, want_block=False)
                 before = pool.get("/api/stats")["job"]
                 until(lambda: bool(proxy.longpoll_connections), description="active longpoll before outage")
                 method = "getblockhash" if source == "longpoll" else "getblocktemplate"
@@ -278,7 +329,7 @@ def run(args):
                         publisher.publish(bytes.fromhex(block))
                     else:
                         proxy.disconnect_longpolls()
-                    until(lambda: not pool.get("/api/stats")["ready"], description="RPC outage detected")
+                    until(lambda: readiness(pool)[1]["rpc"] is False, description="RPC outage detected")
                     status, body = readiness(pool)
                     assert status == 503 and body["ready"] is False and body["rpc"] is False, (status, body)
                     log_start = (pool.directory / "pool.log").stat().st_size
@@ -295,8 +346,8 @@ def run(args):
                 # that might finish before the receiving thread is scheduled.
                 until(discarded, timeout=5, description=f"{source} stale response discarded")
                 assert proxy.reject_templates.is_set()
-                until(lambda: (miner.request("mining.submit", fields).get("error") or [None])[0] == 21,
-                      description="late response cannot extend the RPC failure grace")
+                until(lambda: miner_disconnected(miner),
+                      description="RPC failure grace closes the miner connection")
                 assert readiness(pool)[0] == 503
                 evidence.check(source + "_late_success_cannot_restore_readiness_or_extend_grace")
 
@@ -307,6 +358,11 @@ def run(args):
                 until(recovered, description="fresh post-failure RPC restores readiness and assignments")
                 status, body = readiness(pool)
                 assert status == 200 and body["ready"] is True and body["rpc"] is True, (status, body)
+                recovered_miner, clean = pool.miner("recovered." + source)
+                try:
+                    assert clean[8] and int(clean[0], 16) != before["jobId"], clean
+                finally:
+                    recovered_miner.close()
                 evidence.check(source + "_fresh_request_recovers_after_grace")
             finally:
                 miner.close()
@@ -322,6 +378,18 @@ def run(args):
         if core:
             core.close()
     return 0 if evidence.finish() else 1
+
+
+def miner_disconnected(miner):
+    miner.socket.settimeout(0.1)
+    try:
+        while miner.socket.recv(65536):
+            pass
+        return True
+    except socket.timeout:
+        return False
+    except OSError:
+        return True
 
 
 if __name__ == "__main__":

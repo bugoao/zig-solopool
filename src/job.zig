@@ -332,7 +332,7 @@ pub const Job = struct {
         j.parent = (old.parent orelse old).retain();
         j.txs = old.txs.retain();
         j.created_ms = rt.mono();
-        j.source = "fast_timeout";
+        j.source = old.source;
         j.peer = "";
         j.fast = false;
         return j;

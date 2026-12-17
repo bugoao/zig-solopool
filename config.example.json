@@ -9,7 +9,6 @@
     "rpc_timeout_ms": 10000,
     "failure_grace_ms": 30000,
     "p2p_fast_peer": "127.0.0.1:8333",
-    "p2p_fast_job_timeout_ms": 5000,
     "zmq_block_urls": []
   },
   "coinbase": {

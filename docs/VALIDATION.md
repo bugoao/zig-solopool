@@ -82,6 +82,7 @@ python3 tests/rpc_readiness.py --pool "$pool" --bitcoind "$core"
 | `log_output.py` | 实际进程日志级别、单行转义、隐私字段、P2P 持续离线单次告警及恢复摘要 |
 | `state_compat.py` | 旧版统计及待提交文件中的 worker 标签仍可读取，候选真实接收且不重复计数，公开接口不回退泄露用户名 |
 | `rpc_readiness.py` | 分别扣留 Longpoll / 普通 GBT 成功响应，验证旧响应不能覆盖故障、延长宽限期或恢复作业；新请求能够恢复 |
+| `cross_pool_failover.py` | Zig 和 Miningcore 轮流作为主池。每轮挂起主池 RPC，四个 Stratum 客户端收到断线后连到备用池、授权并提交 share，主池恢复后重新订阅、授权、接收权威 clean job 并再次提交 share |
 | `stratum_recovery.py` | 难度调整仅影响当前连接、连续缓存轮换、旧任务与重复 share 拒绝、轮换后真实出块及小队列背压 |
 | `submit_recovery.py` | 成功回执后立即强杀并重启、在途容量、降低容量后排空、临时文件、异常 RPC、磁盘与 Core 同时故障、首次重试更新失败后的恢复、回执前存储恢复及损坏文件隔离。进程强杀覆盖进程崩溃，物理断电需要在部署环境单独验证 |
 | `stratum_io.py` | 默认 512 个真实矿机连接、唯一 en1、分片/粘包、首尾矿机提交、线程数不随连接数线性增加及资源回收；记录进程 RSS 样本 |
@@ -112,7 +113,20 @@ python tests/p2p_blacklist_perf.py --pool $pool --baseline zig-out/baseline/bin/
 
 `stratum_io.py --miners 1024` 可扩大接入规模，Windows 与 Linux 分别读取真实进程线程数及 RSS。`--baseline --pool <旧程序>` 仅用于记录旧版对照，跳过固定线程数断言；对照报告必须保留该标记与二进制 SHA256。Windows 实测结果不能代替 Linux/Docker 的运行时测试。
 
+## 双池切换与恢复
+
+在两个相邻的仓库分别构建 Zig ReleaseFast 和 Miningcore Release。以下命令在 Zig 仓库根目录运行。
+
+```powershell
+python tests/cross_pool_failover.py --pool zig-out/release-fast/bin/zig-solopool.exe --miningcore ../miningcore-btc-solo/build/MiningcoreBtcSolo.exe --bitcoind 'C:/Program Files/Bitcoin/daemon/bitcoind.exe'
+```
+
+脚本为两个矿池启动独立的 regtest Core，使用随机回环端口及 4 秒测试宽限期。加 `--default-grace` 会使用两池各自默认的 30 秒宽限期，并额外验证 RPC 在宽限期内恢复时，原连接仍能提交 share、接收同链尖的新 clean job 并继续提交。
+
+每轮只挂起主池的模板和链尖 RPC，并验证主池返回 HTTP 503、关闭现有连接、拒绝新连接，以及备用池持续接受 share。客户端在 TCP 断开后切换，在主池恢复就绪后回切。脚本将每个客户端的断线、收到备用池作业和回主池收到 clean job 的时间写入 `artifacts/cross-pool-failover-latest.json`。时间从该轮挂起 RPC 起算，报告也记录 RPC 放行到收到 clean job 的耗时。实体矿机的切换和回切时机由其固件决定。
+
 ## 页面与持续运行
+
 
 独立启动交互实例：
 

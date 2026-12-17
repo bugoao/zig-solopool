@@ -28,9 +28,9 @@
 | `rpc_user`、`rpc_password` | 空 | 用户名和密码认证 |
 | `rpc_cookie_file` | 空 | Cookie 文件；非空时优先于用户名和密码 |
 | `rpc_timeout_ms` | `10000` | 普通 RPC 截止时间，100–120000 ms |
-| `failure_grace_ms` | `30000` | RPC 故障后保留已有作业的宽限期，0–120000 ms |
+| `failure_grace_ms` | `30000` | RPC 失去有效响应时，保留已有作业的宽限期，0–120000 ms。耗尽后关闭 Stratum 连接，直到通过校验的权威 GBT 恢复服务 |
 | `p2p_fast_peer` | `null` | 可选 Bitcoin P2P endpoint，例如 `127.0.0.1:8333` |
-| `p2p_fast_job_timeout_ms` | `5000` | 临时快速作业时限，100–30000 ms |
+| `p2p_fast_job_timeout_ms` | `30000` | 旧配置兼容字段，100–90000 ms，对运行时作业寿命无影响 |
 | `zmq_block_urls` | `[]` | Core 的 `hashblock` 或 `rawblock` 发布地址 |
 
 Core 必须开启 RPC、完成同步并使用匹配的网络和创世块。配置校验不会发起连接，这些检查在启动时执行。
