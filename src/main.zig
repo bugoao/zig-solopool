@@ -42,7 +42,7 @@ fn run(init: std.process.Init) !u8 {
     rt.log("loading config", .{ .path = path });
     const bytes = try rt.readFile(rt.alloc, path, 1024 * 1024);
     defer rt.alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(Config, rt.alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try Config.parse(rt.alloc, bytes);
     defer parsed.deinit();
     const c = &parsed.value;
     try c.validate();

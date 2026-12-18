@@ -308,10 +308,9 @@ pub const Engine = struct {
             now;
         for (e.entries.items) |*entry| {
             if (entry.job.fast) {
-                const keep_shares = !clean and j.submit_old and entry.job.height == j.height and
-                    std.mem.eql(u8, &entry.job.prev, &j.prev);
-                const grace = if (keep_shares) e.config.stratum.late_share_grace_ms else 0;
-                entry.shares_until = @min(entry.shares_until, now + @as(i64, grace));
+                // Core's submitold applies to a previous GBT, while fast work already mines this parent.
+                if (!clean and entry.job.height == j.height and std.mem.eql(u8, &entry.job.prev, &j.prev)) continue;
+                entry.shares_until = @min(entry.shares_until, now);
                 entry.expires = @min(entry.expires, now + @as(i64, e.config.runtime.retired_job_max_age_secs) * 1000);
                 continue;
             }
@@ -898,6 +897,50 @@ test "submitold false invalidates old work once even if the GBT fingerprint is u
         try parsed.value.object.put(parsed.arena.allocator(), "submitold", .{ .bool = true });
         try e.applyResponse(parsed.value, "event", e.failure_epoch);
         try std.testing.expect(e.live(clean));
+    }
+}
+
+test "non-clean same-parent GBT preserves fast work without a retirement deadline" {
+    const fixtures = @import("job_tests.zig");
+    for ([_]bool{ false, true }) |submit_old| {
+        var c = fixtures.setup();
+        c.stratum.late_share_grace_ms = 0;
+        c.runtime.retired_job_max_age_secs = 1;
+        var rpc = Rpc.init(&c);
+        defer rpc.deinit();
+        var e = Engine.init(&c, &rpc);
+        defer e.deinit();
+        var notification: TestNotification = .{};
+        e.notify_context = &notification;
+        e.notify = TestNotification.capture;
+        var parsed = try fixtures.template();
+        defer parsed.deinit();
+        try e.applyResponse(parsed.value, "startup", e.failure_epoch);
+        const original = e.current.?;
+        const fast = try Job.empty(&c, e.nextId(), original.height + 1, original.version, original.bits, original.time, original.min_time, @splat(2), "peer");
+        defer fast.release();
+        try std.testing.expect(try e.publish(fast, .fast, null));
+
+        const obj = &parsed.value.object;
+        const a = parsed.arena.allocator();
+        try obj.put(a, "previousblockhash", .{ .string = "0202020202020202020202020202020202020202020202020202020202020202" });
+        try obj.put(a, "height", .{ .integer = fast.height });
+        try obj.put(a, "submitold", .{ .bool = submit_old });
+        try e.applyResponse(parsed.value, "longpoll", e.failure_epoch);
+
+        try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = false }, notification);
+        try std.testing.expectEqual(WorkStatus.live, e.workStatus(fast.id));
+        const retained = e.entries.items[e.entries.items.len - 2];
+        try std.testing.expectEqual(fast, retained.job);
+        try std.testing.expectEqual(std.math.maxInt(i64), retained.expires);
+        try std.testing.expectEqual(std.math.maxInt(i64), retained.shares_until);
+
+        try obj.put(a, "curtime", .{ .integer = @as(i64, fast.time) + 1 });
+        try obj.put(a, "submitold", .{ .bool = true });
+        try e.applyResponse(parsed.value, "zmq_hashblock", e.failure_epoch);
+        try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = false }, notification);
+        try std.testing.expectEqual(WorkStatus.live, e.workStatus(fast.id));
+        try std.testing.expectEqual(std.math.maxInt(i64), e.entries.items[e.entries.items.len - 3].expires);
     }
 }
 

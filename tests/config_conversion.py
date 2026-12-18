@@ -113,6 +113,29 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(config["stratum"]["extranonce1_size"], 1)
         self.assertIn("stratum.max_connections", result.stderr)
 
+    def test_obsolete_fast_timeout_is_ignored_on_upgrade(self):
+        old_config = {
+            "coinbase": {"address": PAYOUT},
+            "bitcoind": {"rpc_user": "user", "rpc_password": "password", "p2p_fast_job_timeout_ms": 0},
+        }
+        source = self.source("fast-timeout.json", json.dumps(old_config))
+        result = subprocess.run([str(POOL), "--check-config", "--config", str(source)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        converted, ignored = converter.convert(old_config)
+        self.assertNotIn("p2p_fast_job_timeout_ms", converted["bitcoind"])
+        self.assertIn("bitcoind.p2p_fast_job_timeout_ms", ignored)
+        converted, ignored = converter.convert(self.environment(BITCOIN_P2P_FAST_JOB_TIMEOUT_MS=0), PAYOUT)
+        self.assertNotIn("p2p_fast_job_timeout_ms", converted["bitcoind"])
+        self.assertIn("BITCOIN_P2P_FAST_JOB_TIMEOUT_MS", ignored)
+
+        old_config["bitcoind"]["rpc_timout_ms"] = 3000
+        source.write_text(json.dumps(old_config), encoding="utf-8")
+        result = subprocess.run([str(POOL), "--check-config", "--config", str(source)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("UnknownField", result.stdout + result.stderr)
+
     def test_ipv6_rpc_port_and_explicit_port_precedence(self):
         config, _ = converter.convert(self.environment(BITCOIN_RPC_URL="http://[::1]", BITCOIN_RPC_PORT="18443"), PAYOUT)
         self.assertEqual(config["bitcoind"]["rpc_url"], "http://[::1]:18443")

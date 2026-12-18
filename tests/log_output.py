@@ -19,13 +19,45 @@ def run(args):
         core = Core(evidence.directory, args.bitcoind)
         config = core.config()
         config["log_level"] = "info"
+        config["difficulty"].update(min=3e-10, default=3e-10, max=3e-10)
+        config["stratum"]["late_share_grace_ms"] = 0
         pool = Pool(args.pool, evidence.directory / "info", config, duration=60)
         agent = 'Logger "test"\nnext=field\\value\x1b'
         private_name = "PRIVATE_MINER_USERNAME_FOR_LOG_TEST"
         miner = Miner(config["stratum"]["listen_port"], private_name)
-        assert miner.request("mining.subscribe", [agent])["error"] is None
+        subscription = miner.request("mining.subscribe", [agent])
+        assert subscription["error"] is None
+        miner.ex1 = bytes.fromhex(subscription["result"][1])
+        miner.ex2_size = subscription["result"][2]
         assert miner.request("mining.authorize", [private_name, "x"])["result"] is True
-        miner.wait_job()
+        job = miner.wait_job()
+        diff_one = 0xFFFF << (8 * (0x1D - 3))
+        target = int(diff_one / miner.difficulty)
+        accepted = rejected = None
+        for seed in range(64):
+            fields, digest, _, _ = miner.solve(job, extra_seed=seed, want_block=False)
+            if int(digest, 16) <= target:
+                accepted = fields, digest
+            else:
+                rejected = fields, digest
+            if accepted and rejected:
+                break
+        assert accepted and rejected
+        fields, digest = accepted
+        assert miner.request("mining.submit", fields)["result"] is True
+        assert miner.request("mining.submit", fields)["error"][0] == 22
+        low_diff, low_hash = rejected
+        assert miner.request("mining.submit", low_diff)["error"][0] == 23
+        malformed = fields.copy()
+        malformed[2] = "private-input" * 100
+        assert miner.request("mining.submit", malformed)["error"][0] == 20
+        unknown = fields.copy()
+        unknown[1] = "ffffffffffffffff"
+        assert miner.request("mining.submit", unknown)["error"][0] == 21
+        new_tip = core.rpc("generatetoaddress", 1, core.payout)[0]
+        miner.wait_job(previous_hash=new_tip)
+        assert miner.request("mining.submit", fields)["error"][0] == 21
+        miner_ex1 = miner.ex1.hex()
         miner.close(); miner = None
         path = pool.directory / "pool.log"
         until(lambda: "miner disconnected" in path.read_text(encoding="utf-8"), description="logged miner disconnect")
@@ -36,6 +68,22 @@ def run(args):
         assert logs.splitlines() and all(pattern.match(line) for line in logs.splitlines())
         encoded = re.findall(r' ua=("(?:\\.|[^"\\])*")', logs)
         assert encoded and all(json.loads(value) == agent for value in encoded)
+        rejected_lines = [line for line in logs.splitlines() if " WARN share rejected " in line]
+        for reason in ("duplicate_share", "low_difficulty", "invalid_extranonce2", "unknown_job", "stale_job"):
+            assert sum(f"reason={reason} " in line for line in rejected_lines) == 1, rejected_lines
+        duplicate = next(line for line in rejected_lines if "reason=duplicate_share " in line)
+        low = next(line for line in rejected_lines if "reason=low_difficulty " in line)
+        for line, expected_hash in ((duplicate, digest), (low, low_hash)):
+            for token in ("peer=127.0.0.1:", f"en1={miner_ex1}", "subscribed=true", "authorized=true",
+                          f"job_token={job[0]}", f"job_id={job[0]}", "template_job=", "height=",
+                          "en2_hex_length=", "ntime=", "nonce=", "version_bits=", "effective_version_mask=",
+                          "assigned_diff=", f"share_hash={expected_hash}", "actual_diff="):
+                assert token in line, line
+            share_target = re.search(r" share_target=([0-9a-f]{64})(?: |$)", line)
+            assert share_target
+            assert (int(expected_hash, 16) <= int(share_target[1], 16)) == (line == duplicate)
+        assert "private-input" not in logs
+        evidence.check("share_rejections_at_info_have_reason_context_target_and_hash")
         assert not any(" DEBUG " in line for line in logs.splitlines())
         evidence.check("info_logs_escape_control_characters_and_omit_private_worker_and_rpc_credentials")
         pool.close(); pool = None

@@ -28,13 +28,25 @@ pub const Config = struct {
         failure_grace_ms: u32 = 30000,
         zmq_block_urls: []const []const u8 = &.{},
         p2p_fast_peer: ?[]const u8 = null,
-        p2p_fast_job_timeout_ms: u32 = 30000,
     } = .{},
     coinbase: struct { address: []const u8 = "", message: []const u8 = "ZigSolo", segwit_commitment: bool = true } = .{},
     difficulty: Difficulty = .{},
     runtime: struct { data_dir: []const u8 = "data", keep_old_jobs: u8 = 3, max_retired_jobs: u8 = 8, retired_job_max_age_secs: u32 = 15, max_retained_transaction_bytes: u64 = 67108864, max_share_keys: u32 = 16384, max_pending_blocks: u32 = 256, stats_interval_secs: u32 = 30 } = .{},
     api: struct { enabled: bool = true, listen_addr: []const u8 = "127.0.0.1", listen_port: u16 = 7152, public_origin: ?[]const u8 = null, p2p_fast_peer_uuid: ?[]const u8 = null } = .{},
     p2p: struct { enabled: bool = true, auto_enabled: bool = true, target_peers: u16 = 30, inactive_hours: u16 = 24, fixed_inactive_hours: u16 = 24, enable_ipv6: bool = false, discovery_seeds: []const []const u8 = &.{}, allow_regtest_fast: bool = true, regtest_discovery: bool = false } = .{},
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
+        return std.json.parseFromSlice(Config, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
+            if (err != error.UnknownField) return err;
+            // Accept the removed fast-job timeout in existing config files.
+            var old = try std.json.parseFromSlice(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
+            errdefer old.deinit();
+            if (old.value != .object) return err;
+            const node = old.value.object.getPtr("bitcoind") orelse return err;
+            if (node.* != .object or !node.object.orderedRemove("p2p_fast_job_timeout_ms")) return err;
+            const config = try std.json.parseFromValueLeaky(Config, old.arena.allocator(), old.value, .{});
+            return .{ .arena = old.arena, .value = config };
+        };
+    }
     pub fn chain(c: *const Config) !addr.Network {
         if (std.mem.eql(u8, c.network, "mainnet") or std.mem.eql(u8, c.network, "bitcoin")) return .mainnet;
         if (std.mem.eql(u8, c.network, "testnet")) return .testnet;
@@ -50,7 +62,7 @@ pub const Config = struct {
         if (c.stratum.clean_broadcast_timeout_ms < 100 or c.stratum.clean_broadcast_timeout_ms > 30000 or c.stratum.late_share_grace_ms > 30000 or c.stratum.listen_port == 0 or (c.api.enabled and c.api.listen_port == 0)) return error.InvalidStratumLimits;
         _ = try addr.decode(c.coinbase.address, n);
         if (c.coinbase.message.len > 80 or c.runtime.keep_old_jobs > 64 or c.runtime.max_retired_jobs < 1 or c.runtime.max_retired_jobs > 64 or c.runtime.max_share_keys < 64 or c.runtime.max_share_keys > 1048576 or c.runtime.max_pending_blocks < 1 or c.runtime.max_pending_blocks > 4096) return error.InvalidRuntimeLimits;
-        if (c.bitcoind.rpc_timeout_ms < 100 or c.bitcoind.rpc_timeout_ms > 120000 or c.bitcoind.failure_grace_ms > 120000 or c.bitcoind.p2p_fast_job_timeout_ms < 100 or c.bitcoind.p2p_fast_job_timeout_ms > 90000) return error.InvalidRpcLimits;
+        if (c.bitcoind.rpc_timeout_ms < 100 or c.bitcoind.rpc_timeout_ms > 120000 or c.bitcoind.failure_grace_ms > 120000) return error.InvalidRpcLimits;
         if (c.runtime.retired_job_max_age_secs < 1 or c.runtime.retired_job_max_age_secs > 300 or c.runtime.stats_interval_secs < 1 or c.runtime.max_retained_transaction_bytes > 17179869184) return error.InvalidRuntimeLimits;
         try c.difficulty.validate();
         if (c.api.public_origin) |origin| _ = @import("http_origin.zig").Origin.parse(origin) catch return error.InvalidPublicOrigin;

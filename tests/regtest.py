@@ -309,9 +309,15 @@ def check_fast_job_submission(pool, core, peer, checked):
     rpc = core.rpc
     tip = rpc("getbestblockhash")
     tip_height = rpc("getblockcount")
-    miner, parent_job = pool.miner("fast-job.worker")
+
+    def authoritative_job():
+        job = pool.get("/api/stats")["job"]
+        return job if not job["fast"] and job["height"] == tip_height + 1 else None
+
+    authority = until(authoritative_job, description="Core template for the fast candidate's parent")
+    miner, _ = pool.miner("fast-job.worker")
     with closing(miner):
-        assert Miner.previous_hash(parent_job) == tip, parent_job
+        parent_job = miner.wait_job(previous_hash=tip, job_id=authority["jobId"])
         _, parent_hash, parent_coinbase, parent_header = miner.solve(parent_job, extra_seed=41)
         peer.send("headers", b"\x01" + parent_header + b"\x00")
 
@@ -424,13 +430,19 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked)
 
         full = miner.wait_job(previous_hash=takeover_hash, job_id=int(takeover_job[0], 16) + 1)
         assert full[8] is False, full
-        assert miner.request("mining.submit", late_share)["error"][0] == 21
+        receipt = miner.request("mining.submit", late_share)
+        assert receipt["result"] is True and receipt["error"] is None, receipt
+        # A same-parent takeover used to expire the fast job after 15 seconds.
+        time.sleep(15.1)
+        late_share, _, _, _ = miner.solve(takeover_job, extra_seed=46, want_block=False)
+        receipt = miner.request("mining.submit", late_share)
+        assert receipt["result"] is True and receipt["error"] is None, receipt
         receipt = miner.request("mining.submit", child)
         assert receipt["result"] is True, receipt
         until(lambda: rpc("getbestblockhash") == child_hash, description="in-flight fast block confirmed by Core")
         proxy.template_transform = None
         miner.wait_job(previous_hash=child_hash)
-        checked("submitold_false_preserves_only_same_parent_fast_blocks", {"hash": child_hash})
+        checked("same_parent_gbt_preserves_fast_shares_and_blocks_past_old_deadline", {"hash": child_hash})
 
         tip = check_fast_job_submission(pool, core, fake_peer, checked)
         current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
@@ -536,8 +548,9 @@ def run(args):
             checked("real_bitcoin_core_started", {"version": version, "height": rpc("getblockcount")})
 
             config = core.config()
-            config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", failure_grace_ms=500,
-                                     p2p_fast_job_timeout_ms=750, zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
+            # Keep routine Core scheduling delays distinct from the later injected outage.
+            config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", failure_grace_ms=5000,
+                                     zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
                                      p2p_fast_peer=f"127.0.0.1:{core.p2p_port}")
             config["stratum"].update(extranonce1_size=4, extranonce2_size=8, idle_timeout_secs=180, max_connections=1,
                                      public_url="stratum+tcp://private-pool.example.invalid:3333")

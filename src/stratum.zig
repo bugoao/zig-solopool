@@ -312,7 +312,8 @@ const Client = struct {
     generation: u64 = 0,
     last_template: u64 = 0,
     close_reason: []const u8 = "ServerStopping",
-    last_job_warning: ?i64 = null,
+    retired_assignments: [32]u64 = @splat(0),
+    next_retired_assignment: usize = 0,
     assignments: rt.List(Assignment),
     seen: std.AutoHashMap(btc.Hash, Seen),
     seen_prune_keys: rt.List(btc.Hash),
@@ -515,6 +516,7 @@ const Client = struct {
             const a = c.assignments.items[i];
             if (a.expires <= rt.mono() or c.server.engine.workStatus(a.job.id) == .expired) {
                 const old = c.assignments.orderedRemove(i);
+                c.rememberRetiredAssignment(old.id);
                 const prev = old.job.prev;
                 var retained = false;
                 for (c.assignments.items) |remaining| {
@@ -556,6 +558,18 @@ const Client = struct {
                     try c.acceptShare(pending.id, pending.hash, pending.diff, true, pending.elapsed);
                 } else {
                     _ = c.seen.remove(pending.hash);
+                    rt.warn("share rejected", .{
+                        .reason = "block_storage_unavailable",
+                        .code = 20,
+                        .peer = c.stream.socket.address,
+                        .en1 = c.ex1_hex.text(),
+                        .ua = c.agent.text(),
+                        .subscribed = c.subscribed,
+                        .authorized = c.authorized,
+                        .assigned_diff = pending.diff,
+                        .share_hash = rt.fmt("{x:0>64}", .{std.mem.readInt(u256, &pending.hash, .little)}),
+                        .actual_diff = btc.difficulty(pending.hash),
+                    });
                     try c.reject(pending.id, 20, "Block storage unavailable");
                 }
             }
@@ -648,7 +662,10 @@ const Client = struct {
         const bytes = try output.toOwnedSlice();
         // Commit only after every allocation succeeds; old work cannot survive a cache reset.
         if (rotate) {
-            for (c.assignments.items) |a| a.job.release();
+            for (c.assignments.items) |a| {
+                c.rememberRetiredAssignment(a.id);
+                a.job.release();
+            }
             c.assignments.clearRetainingCapacity();
             c.seen.clearRetainingCapacity();
             c.seen_prune_keys.clearRetainingCapacity();
@@ -693,13 +710,53 @@ const Client = struct {
         c.mutex.unlock();
         c.server.stats.setDiff(c.id, sent.diff);
     }
-    fn rejectJob(c: *Client, id: std.json.Value, job: []const u8, reason: []const u8) !void {
-        const now = rt.mono();
-        if (c.last_job_warning == null or now - c.last_job_warning.? >= 5000) {
-            c.last_job_warning = now;
-            rt.debugLog("share job not found", .{ .en1 = c.ex1_hex.text(), .job_id = job[0..@min(job.len, 16)], .reason = reason, .last_job = c.last_sent, .template = c.last_template, .assignments = c.assignments.items.len });
+    // Called with the client lock held. Keep only IDs once jobs are released.
+    fn rememberRetiredAssignment(c: *Client, id: u64) void {
+        c.retired_assignments[c.next_retired_assignment] = id;
+        c.next_retired_assignment = (c.next_retired_assignment + 1) % c.retired_assignments.len;
+    }
+    fn submittedText(params: []const std.json.Value, index: usize) ?[]const u8 {
+        if (index >= params.len or params[index] != .string) return null;
+        return params[index].string;
+    }
+    fn diagnosticHex(text: ?[]const u8, max_len: usize) []const u8 {
+        const value = text orelse return "invalid";
+        if (value.len == 0 or value.len > max_len) return "invalid";
+        for (value) |byte| switch (byte) {
+            '0'...'9', 'a'...'f', 'A'...'F' => {},
+            else => return "invalid",
+        };
+        return value;
+    }
+    fn rejectShare(c: *Client, id: std.json.Value, params: []const std.json.Value, code: u8, message: []const u8, reason: []const u8, assignment: ?Assignment, hash: ?btc.Hash) !void {
+        if (rt.log_level != .err) {
+            const token = diagnosticHex(submittedText(params, 1), 16);
+            const extra = submittedText(params, 2);
+            rt.warn("share rejected", .{
+                .reason = reason,
+                .code = code,
+                .peer = c.stream.socket.address,
+                .en1 = c.ex1_hex.text(),
+                .ua = c.agent.text(),
+                .subscribed = c.subscribed,
+                .authorized = c.authorized,
+                .job_token = token,
+                .job_id = token,
+                .template_job = if (assignment) |a| a.job.id_text else null,
+                .height = if (assignment) |a| a.job.height else null,
+                .en2 = diagnosticHex(extra, 16),
+                .en2_hex_length = if (extra) |value| value.len else null,
+                .ntime = diagnosticHex(submittedText(params, 3), 8),
+                .nonce = diagnosticHex(submittedText(params, 4), 8),
+                .version_bits = if (params.len < 6) "none" else diagnosticHex(submittedText(params, 5), 8),
+                .effective_version_mask = if (assignment) |a| rt.fmt("{x:0>8}", .{a.mask}) else null,
+                .assigned_diff = if (assignment) |a| a.diff else null,
+                .share_hash = if (hash) |value| rt.fmt("{x:0>64}", .{std.mem.readInt(u256, &value, .little)}) else null,
+                .share_target = if (assignment) |a| rt.fmt("{x:0>64}", .{a.target}) else null,
+                .actual_diff = if (hash) |value| btc.difficulty(value) else null,
+            });
         }
-        return c.reject(id, 21, "Job not found");
+        return c.reject(id, code, message);
     }
     fn request(c: *Client, line: []const u8) !void {
         // A normal submit is parsed entirely in stack storage.
@@ -712,7 +769,13 @@ const Client = struct {
         const id = rt.get(root, "id");
         const method = rt.str(rt.get(root, "method"));
         const params = rt.get(root, "params");
-        if (root != .object or method.len == 0 or (id != .null and id != .integer and id != .string) or (id == .string and id.string.len > 128) or params != .array) return c.reject(id, 20, "Invalid request");
+        if (root != .object or method.len == 0 or (id != .null and id != .integer and id != .string) or (id == .string and id.string.len > 128) or params != .array) {
+            if (std.mem.eql(u8, method, "mining.submit")) {
+                const fields = if (params == .array) params.array.items else &.{};
+                return c.rejectShare(id, fields, 20, "Invalid request", "malformed_submit_request", null, null);
+            }
+            return c.reject(id, 20, "Invalid request");
+        }
         const p = params.array.items;
         if (std.mem.eql(u8, method, "mining.subscribe")) {
             c.mutex.lock();
@@ -829,20 +892,20 @@ const Client = struct {
         const subscribed = c.subscribed;
         const authorized = c.authorized;
         c.mutex.unlock();
-        if (!subscribed) return c.reject(id, 25, "Not subscribed");
-        if (!authorized) return c.reject(id, 24, "Unauthorized");
-        if (params.len < 5 or params.len > 6) return c.reject(id, 20, "Invalid submit parameters");
-        for (params) |p| if (p != .string) return c.reject(id, 20, "Submit fields must be strings");
-        if (!std.mem.eql(u8, params[0].string, c.name.text())) return c.reject(id, 24, "Worker mismatch");
+        if (!subscribed) return c.rejectShare(id, params, 25, "Not subscribed", "not_subscribed", null, null);
+        if (!authorized) return c.rejectShare(id, params, 24, "Unauthorized", "unauthorized", null, null);
+        if (params.len < 5 or params.len > 6) return c.rejectShare(id, params, 20, "Invalid submit parameters", "invalid_submit_parameters", null, null);
+        for (params) |p| if (p != .string) return c.rejectShare(id, params, 20, "Submit fields must be strings", "invalid_submit_field_type", null, null);
+        if (!std.mem.eql(u8, params[0].string, c.name.text())) return c.rejectShare(id, params, 24, "Worker mismatch", "worker_mismatch", null, null);
         const job_text = params[1].string;
-        if (job_text.len == 0 or job_text.len > 16) return c.rejectJob(id, job_text, "InvalidJobId");
-        const key = std.fmt.parseInt(u64, job_text, 16) catch return c.rejectJob(id, job_text, "InvalidJobId");
+        if (job_text.len == 0 or job_text.len > 16) return c.rejectShare(id, params, 21, "Job not found", "invalid_job_id", null, null);
+        const key = std.fmt.parseInt(u64, job_text, 16) catch return c.rejectShare(id, params, 21, "Job not found", "invalid_job_id", null, null);
         var en2: [8]u8 = undefined;
         const en2_len = c.server.config.stratum.extranonce2_size;
-        btc.unhex(en2[0..en2_len], params[2].string) catch return c.reject(id, 20, "Invalid extranonce2");
-        const time = btc.parse32(params[3].string) catch return c.reject(id, 20, "Invalid ntime");
-        const nonce = btc.parse32(params[4].string) catch return c.reject(id, 20, "Invalid nonce");
-        const version_bits = if (params.len == 6) btc.parse32(params[5].string) catch return c.reject(id, 20, "Invalid version bits") else 0;
+        btc.unhex(en2[0..en2_len], params[2].string) catch return c.rejectShare(id, params, 20, "Invalid extranonce2", "invalid_extranonce2", null, null);
+        const time = btc.parse32(params[3].string) catch return c.rejectShare(id, params, 20, "Invalid ntime", "invalid_ntime", null, null);
+        const nonce = btc.parse32(params[4].string) catch return c.rejectShare(id, params, 20, "Invalid nonce", "invalid_nonce", null, null);
+        const version_bits = if (params.len == 6) btc.parse32(params[5].string) catch return c.rejectShare(id, params, 20, "Invalid version bits", "invalid_version_bits", null, null) else 0;
         c.mutex.lock();
         c.pruneLocked();
         var found: ?Assignment = null;
@@ -851,11 +914,14 @@ const Client = struct {
             _ = a.job.retain();
             break;
         };
+        const retired = found == null and key != 0 and std.mem.indexOfScalar(u64, &c.retired_assignments, key) != null;
         c.mutex.unlock();
-        const a = found orelse return c.rejectJob(id, job_text, "AssignmentNotFound");
+        const a = found orelse return c.rejectShare(id, params, 21, "Job not found", if (retired) "stale_job" else "unknown_job", null, null);
         defer a.job.release();
-        if (version_bits & ~a.mask != 0 or (params.len == 6 and !c.rolling)) return c.reject(id, 20, "Version bits outside mask");
-        if (time < a.job.min_time or time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return c.reject(id, 20, "Invalid block time");
+        if (params.len == 6 and !c.rolling) return c.rejectShare(id, params, 20, "Version bits outside mask", "unexpected_version_bits", a, null);
+        if (version_bits & ~a.mask != 0) return c.rejectShare(id, params, 20, "Version bits outside mask", "version_bits_outside_mask", a, null);
+        if (time < a.job.min_time) return c.rejectShare(id, params, 20, "Invalid block time", "ntime_too_old", a, null);
+        if (time > @as(u64, @intCast(@divFloor(rt.now(), 1000))) + 7200) return c.rejectShare(id, params, 20, "Invalid block time", "ntime_too_new", a, null);
         const started = std.Io.Timestamp.now(rt.io, .awake).nanoseconds;
         var cb_buffer: [512]u8 = undefined;
         const cb = a.job.coinbaseWork(c.ex1[0..c.server.config.stratum.extranonce1_size], en2[0..en2_len], a.generation, &cb_buffer);
@@ -864,22 +930,22 @@ const Client = struct {
         const hash = btc.hash(&h);
         const is_block = btc.meets(hash, a.job.target);
         if (a.job.fast) switch (c.server.engine.workStatus(a.job.id)) {
-            .expired => return c.rejectJob(id, job_text, "FastJobExpired"),
-            .block_only => if (!is_block) return c.rejectJob(id, job_text, "FastJobBlockOnly"),
+            .expired => return c.rejectShare(id, params, 21, "Job not found", "stale_job", a, hash),
+            .block_only => if (!is_block) return c.rejectShare(id, params, 21, "Job not found", "stale_job", a, hash),
             .live => {},
         };
         const accepted = btc.meets(hash, a.target);
         // A consensus-valid block remains valid when the local share target is harder.
-        if (!accepted and !is_block) return c.reject(id, 23, "Low difficulty share");
+        if (!accepted and !is_block) return c.rejectShare(id, params, 23, "Low difficulty share", "low_difficulty", a, hash);
         c.mutex.lock();
         if (c.seen.contains(hash)) {
             c.mutex.unlock();
-            return c.reject(id, 22, "Duplicate share");
+            return c.rejectShare(id, params, 22, "Duplicate share", "duplicate_share", a, hash);
         }
         if (c.seen.count() >= c.server.config.runtime.max_share_keys and !is_block) {
             c.mutex.unlock();
             c.rotate_requested = true;
-            return c.rejectJob(id, job_text, "WorkRotationPending");
+            return c.rejectShare(id, params, 21, "Job not found", "share_tracking_capacity_exceeded", a, hash);
         }
         c.seen.put(hash, .{ .prev = a.job.prev }) catch |err| {
             c.mutex.unlock();
@@ -898,9 +964,9 @@ const Client = struct {
                 c.mutex.lock();
                 _ = c.seen.remove(hash);
                 c.mutex.unlock();
-                if (err == error.DuplicateCandidate) return c.reject(id, 22, "Duplicate share");
+                if (err == error.DuplicateCandidate) return c.rejectShare(id, params, 22, "Duplicate share", "duplicate_share", a, hash);
                 rt.errorLog("block enqueue failed", .{ .height = a.job.height, .reason = @errorName(err) });
-                return c.reject(id, 20, "Block submission unavailable");
+                return c.rejectShare(id, params, 20, "Block submission unavailable", "block_submission_unavailable", a, hash);
             };
             c.block_reply = .{ .receipt = receipt, .id = saved_id, .hash = hash, .diff = a.diff, .elapsed = @intCast(@max(0, std.Io.Timestamp.now(rt.io, .awake).nanoseconds - started)) };
             return;

@@ -30,6 +30,7 @@ class ResponseGate:
         self.rpc, self.auth = rpc, rpc.auth
         self.lock = threading.Lock()
         self.armed = {}
+        self.reject_fresh_templates = threading.Event()
 
     @contextmanager
     def hold(self, method, *, longpoll=False):
@@ -47,8 +48,12 @@ class ResponseGate:
             response.release.set()
 
     def __call__(self, method, *params):
-        result = self.rpc(method, *params)
         longpoll = bool(method == "getblocktemplate" and params and params[0].get("longpollid"))
+        if self.reject_fresh_templates.is_set() and (
+            method == "getbestblockhash" or (method == "getblocktemplate" and not longpoll)
+        ):
+            raise RuntimeError("Injected health probe and ordinary GBT outage")
+        result = self.rpc(method, *params)
         with self.lock:
             response = self.armed.pop((method, longpoll), None)
         if response is None:
@@ -312,26 +317,24 @@ def run(args):
         for source in ("longpoll", "event"):
             miner, _ = pool.miner("readiness." + source)
             try:
-                before = pool.get("/api/stats")["job"]
                 until(lambda: bool(proxy.longpoll_connections), description="active longpoll before outage")
-                method = "getblockhash" if source == "longpoll" else "getblocktemplate"
-                with gate.hold(method) as response:
+                with gate.hold("getblocktemplate", longpoll=source == "longpoll") as response:
                     if source == "longpoll":
-                        # No ZMQ event yet: only longpoll can be checking this guard.
+                        # Hold the actual Longpoll result before its guard. Fail ordinary
+                        # GBTs before advancing the tip so none can publish that height.
+                        gate.reject_fresh_templates.set()
                         block = core.rpc("generatetoaddress", 1, core.payout)[0]
                     else:
                         # An unconfirmed notification forces an ordinary GBT at the current tip.
                         publisher.publish(bytes(32))
                     assert response.arrived.wait(5), f"{source} response did not reach the gate"
-
-                    proxy.reject_templates.set()
                     if source == "longpoll":
-                        publisher.publish(bytes.fromhex(block))
-                    else:
-                        proxy.disconnect_longpolls()
+                        assert response.result["previousblockhash"] == block
+                    gate.reject_fresh_templates.set()
                     until(lambda: readiness(pool)[1]["rpc"] is False, description="RPC outage detected")
                     status, body = readiness(pool)
                     assert status == 503 and body["ready"] is False and body["rpc"] is False, (status, body)
+                    before = pool.get("/api/stats")["job"]
                     log_start = (pool.directory / "pool.log").stat().st_size
 
                 def discarded():
@@ -340,18 +343,22 @@ def run(args):
                     snapshot = pool.get("/api/stats")["job"]
                     assert snapshot["jobId"] == before["jobId"], (source, before, snapshot)
                     assert snapshot["lastRefreshMs"] == before["lastRefreshMs"], (source, before, snapshot)
-                    return "template_response_superseded" in log_since(pool, log_start)
+                    return any(
+                        "template_response_superseded" in line and
+                        ("source=longpoll" in line) == (source == "longpoll")
+                        for line in log_since(pool, log_start).splitlines()
+                    )
 
                 # Wait for explicit processing of the held result, not a sleep
                 # that might finish before the receiving thread is scheduled.
                 until(discarded, timeout=5, description=f"{source} stale response discarded")
-                assert proxy.reject_templates.is_set()
+                assert gate.reject_fresh_templates.is_set()
                 until(lambda: miner_disconnected(miner),
                       description="RPC failure grace closes the miner connection")
                 assert readiness(pool)[0] == 503
                 evidence.check(source + "_late_success_cannot_restore_readiness_or_extend_grace")
 
-                proxy.reject_templates.clear()
+                gate.reject_fresh_templates.clear()
                 def recovered():
                     snapshot = pool.get("/api/stats")
                     return snapshot["ready"] and snapshot["job"]["jobId"] != before["jobId"]
@@ -365,6 +372,7 @@ def run(args):
                     recovered_miner.close()
                 evidence.check(source + "_fresh_request_recovers_after_grace")
             finally:
+                gate.reject_fresh_templates.clear()
                 miner.close()
     except Exception as error:
         return 0 if evidence.finish(error) else 1

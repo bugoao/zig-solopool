@@ -86,7 +86,7 @@ python3 tests/rpc_readiness.py --pool "$pool" --bitcoind "$core"
 | `stratum_recovery.py` | 难度调整仅影响当前连接、连续缓存轮换、旧任务与重复 share 拒绝、轮换后真实出块及小队列背压 |
 | `submit_recovery.py` | 成功回执后立即强杀并重启、在途容量、降低容量后排空、临时文件、异常 RPC、磁盘与 Core 同时故障、首次重试更新失败后的恢复、回执前存储恢复及损坏文件隔离。进程强杀覆盖进程崩溃，物理断电需要在部署环境单独验证 |
 | `stratum_io.py` | 默认 512 个真实矿机连接、唯一 en1、分片/粘包、首尾矿机提交、线程数不随连接数线性增加及资源回收；记录进程 RSS 样本 |
-| `regtest.py` | Stratum、BIP310、VarDiff、SegWit、固定收款、真实区块接收、P2P/ZMQ、重组、RPC 中断及重启恢复 |
+| `regtest.py` | Stratum、BIP310、VarDiff、SegWit、固定收款、真实区块接收、P2P/ZMQ、重组、RPC 中断及重启恢复。同父块全模板以 `clean_jobs=false` 接管后，核对原快作业在 15 秒后仍可提交 share 和真实区块 |
 | `p2p_matrix.py` | IPv4/IPv6、畸形帧、握手故障、addr/addrv2、发现、晋升、黑名单及持久化边界 |
 | `p2p_management.py` | 分页与概览、增量导入及分类计数、黑名单单条解除、并发设置、取消扫描、无效批次回滚和五次 TCP 探测 |
 | `p2p_load.py` | 4 个重复重连节点和 4 个并行管理客户端，记录刷新延迟、INFO 生命周期行数和状态文件改写次数。传入 `--baseline` 可顺序对照原二进制 |

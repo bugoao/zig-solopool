@@ -30,8 +30,9 @@
 | `rpc_timeout_ms` | `10000` | 普通 RPC 截止时间，100–120000 ms |
 | `failure_grace_ms` | `30000` | RPC 失去有效响应时，保留已有作业的宽限期，0–120000 ms。耗尽后关闭 Stratum 连接，直到通过校验的权威 GBT 恢复服务 |
 | `p2p_fast_peer` | `null` | 可选 Bitcoin P2P endpoint，例如 `127.0.0.1:8333` |
-| `p2p_fast_job_timeout_ms` | `30000` | 旧配置兼容字段，100–90000 ms，对运行时作业寿命无影响 |
 | `zmq_block_urls` | `[]` | Core 的 `hashblock` 或 `rawblock` 发布地址 |
+
+已移除 `bitcoind.p2p_fast_job_timeout_ms`。旧 JSON 中的该字段会被忽略，配置转换工具会省略它。快作业按模板和缓存状态保留。
 
 Core 必须开启 RPC、完成同步并使用匹配的网络和创世块。配置校验不会发起连接，这些检查在启动时执行。
 
@@ -60,7 +61,7 @@ Longpoll 是持续等待的独立请求，不使用普通 RPC 超时作为空闲
 | `send_queue_capacity` | `64` | 每连接响应队列容量；作业另有一个合并槽 |
 | `write_timeout_secs` | `5` | 矿机写入超时 |
 | `clean_broadcast_timeout_ms` | `1500` | 干净作业通知的实际写入时限，与 `write_timeout_secs` 取较小值 |
-| `late_share_grace_ms` | `2000` | 历史作业 share 处理窗口 |
+| `late_share_grace_ms` | `2000` | clean 通知写入后，旧普通作业分配继续接收迟到 share 的窗口，仍受模板状态限制 |
 | `idle_timeout_secs` | `60` | 连接建立后未完成授权的超时，不作用于已授权矿机 |
 
 局域网接入时，将 `listen_addr` 设置为服务器的 LAN 地址或 `0.0.0.0`，并向矿机提供实际 endpoint。矿池不会在公开 API 中发布该接入信息。兼容字段 `stratum.public_url` 不用于公开 API 输出。
@@ -75,9 +76,11 @@ Stratum 由一个接入线程和一个共享非阻塞 I/O 线程处理连接，�
 
 模板发布 ID 按发布顺序递增。`/api/stats` 中的 `job.jobId` 是模板 ID，矿机收到的提交 ID 还标识该连接的难度分配，二者可以不同。VarDiff 和 `mining.suggest_difficulty` 仅更新当前连接，不获取额外 GBT，也不淘汰其他连接的任务。旧 assignment 在有界保留窗口内继续按分配时的目标校验。
 
+当 ZMQ 或 Longpoll 取得的全模板在同一父块和高度上以 `clean_jobs=false` 接管快作业，旧快作业继续接收普通 share 和达到网络难度的区块候选，包括 Core 对上一份 GBT 返回 `submitold=false` 的情况。此时按作业数量、连接分配数量和交易数据预算保留旧作业。真正退役后才适用 `retired_job_max_age_secs`。
+
 `max_share_keys` 达到上限或连接内 assignment 预算耗尽时，该连接自动更新 coinbase 中的 8 字节工作轮次，并发送 `clean_jobs=true`。旧任务立即失效，迟到 share 返回 21；新任务继续接收，不断开连接，也不改变 extranonce1/extranonce2 大小。工作轮次占用 coinbase scriptSig 共 9 字节，计入长度与区块重量校验。正常区块切换仍使用 `late_share_grace_ms`，版本 mask 变化仍立即失效旧分配。
 
-尚未开始发送的作业合并为最新通知，并保留必要的 clean 标志。响应队列满时暂停读取，发送恢复后继续处理；已开始写入的通知使用实际写入超时。`miner disconnected` 的 INFO 日志包含关闭原因、队列长度和最近任务；DEBUG 下的 `share job not found` 每连接最多每 5 秒记录一次。
+尚未开始发送的作业合并为最新通知，并保留必要的 clean 标志。响应队列满时暂停读取，发送恢复后继续处理；已开始写入的通知使用实际写入超时。`miner disconnected` 的 INFO 日志包含关闭原因、队列长度和最近任务；`info` 和 `warn` 配置会输出 `WARN share rejected`，包含拒绝原因、Stratum 错误码、矿机连接及提交字段。任务分配可用时会附上模板 ID、区块高度、版本掩码、分配难度和目标。完成哈希计算后会附上份额哈希和实际难度。近期退役的连接任务显示为 `stale_job`。
 
 ## 难度与 VarDiff
 
@@ -162,8 +165,8 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 | `runtime` 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `data_dir` | `data` | 可写持久化目录 |
-| `keep_old_jobs` | `3` | 历史作业保留预算 |
-| `max_retired_jobs` | `8` | 额外退役作业预算 |
+| `keep_old_jobs` | `3` | 历史作业预算的一部分，引擎最多缓存 `keep_old_jobs + max_retired_jobs + 1` 个作业 |
+| `max_retired_jobs` | `8` | 额外的作业数量预算，与 `keep_old_jobs` 合计 |
 | `retired_job_max_age_secs` | `15` | 退役作业最长保留时间 |
 | `max_retained_transaction_bytes` | `67108864` | 保留交易数据预算，64 MiB |
 | `max_share_keys` | `16384` | Share 去重记录预算 |
