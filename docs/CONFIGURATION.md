@@ -34,6 +34,8 @@
 
 已移除 `bitcoind.p2p_fast_job_timeout_ms`。旧 JSON 中的该字段会被忽略，配置转换工具会省略它。快作业按模板和缓存状态保留。
 
+P2P 抢先发布 clean 后，ZMQ 和 Longpoll 继续请求模板。Core 仍在上一链尖时，旧 GBT 只能推进 Longpoll 游标。快父块的确认期限使用 `failure_grace_ms`，从快作业发布起算。旧链尖的 RPC 成功不会延长期限。超期暂停发工，直到 Core 确认快父块、选择其他活动链尖或明确报告快父块无效。关闭 P2P 时，由 ZMQ 和 Longpoll 竞争发布新区块的 clean 作业。
+
 Core 必须开启 RPC、完成同步并使用匹配的网络和创世块。配置校验不会发起连接，这些检查在启动时执行。
 
 Longpoll 是持续等待的独立请求，不使用普通 RPC 超时作为空闲超时。模板由 Longpoll 和事件更新，不配置周期性 GBT 轮询。检测到 RPC 失败后会令 `/readyz` 返回 503，已有作业在宽限期内仍可处理；迟到的旧成功响应不会延长宽限期。

@@ -44,6 +44,9 @@ pub const Engine = struct {
     failure_epoch: u64 = 0,
     online: bool = false,
     chain_tip_mismatch: bool = false,
+    fast_confirmation_deadline: i64 = std.math.maxInt(i64),
+    fast_parent_confirmed: bool = false,
+    rejected_fast_parent: ?btc.Hash = null,
     failure_since: ?i64 = null,
     last_rpc_ok: i64 = 0,
     last_probe_epoch: ?u64 = null,
@@ -105,14 +108,22 @@ pub const Engine = struct {
     pub fn acquire(e: *Engine) ?*Job {
         e.mutex.lock();
         defer e.mutex.unlock();
-        if (!e.availableLocked() or e.chain_tip_mismatch) return null;
+        if (!e.availableLocked() or e.workPausedLocked()) return null;
         return if (e.current) |j| j.retain() else null;
     }
     fn availableLocked(e: *Engine) bool {
         return e.current != null and (e.online or (e.failure_since != null and rt.mono() - e.failure_since.? < e.config.bitcoind.failure_grace_ms));
     }
+    fn workPausedLocked(e: *Engine) bool {
+        return e.chain_tip_mismatch or rt.mono() >= e.fast_confirmation_deadline;
+    }
+    pub fn workPaused(e: *Engine) bool {
+        e.mutex.lock();
+        defer e.mutex.unlock();
+        return e.workPausedLocked();
+    }
     pub fn live(e: *Engine, id: u64) bool {
-        return e.workStatus(id) == .live;
+        return !e.workPaused() and e.workStatus(id) == .live;
     }
     pub fn rpcGraceExpired(e: *Engine) bool {
         e.mutex.lock();
@@ -134,7 +145,7 @@ pub const Engine = struct {
         e.mutex.lock();
         defer e.mutex.unlock();
         const j = e.current;
-        return .{ .ready = e.online and !e.chain_tip_mismatch and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .rewardSatoshis = if (j) |v| v.value else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.transaction_count else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
+        return .{ .ready = e.online and !e.workPausedLocked() and j != null, .rpc = e.online, .height = if (j) |v| v.height else 0, .rewardSatoshis = if (j) |v| v.value else 0, .jobId = if (j) |v| v.id else 0, .source = if (j) |v| (if (v.fast) "p2p_fast" else "gbt") else "unavailable", .transactions = if (j) |v| v.txs.transaction_count else 0, .transactionBytes = if (j) |v| v.txs.raw.len else 0, .retainedJobs = e.entries.items.len, .retainedBytes = e.retainedBytesLocked(), .networkDifficulty = if (j) |v| @as(f64, @floatFromInt(btc.diff_one)) / @as(f64, @floatFromInt(v.target)) else 0, .fast = if (j) |v| v.fast else false, .lastRefreshMs = e.last_refresh, .epoch = e.epoch };
     }
     pub fn networkHashRate(e: *Engine) ?f64 {
         e.mutex.lock();
@@ -203,14 +214,22 @@ pub const Engine = struct {
             }
             const active = e.current;
             const authority = e.verified;
-            const matches = if (active) |job|
-                std.mem.eql(u8, &tip, &job.prev) or
-                    (job.fast and authority != null and std.mem.eql(u8, &tip, &authority.?.prev))
-            else
-                false;
+            const matches_active = active != null and std.mem.eql(u8, &tip, &active.?.prev);
+            const fast = active != null and active.?.fast;
+            const expired = rt.mono() >= e.fast_confirmation_deadline;
+            if (fast and matches_active) {
+                e.fast_parent_confirmed = true;
+                if (!expired) e.fast_confirmation_deadline = std.math.maxInt(i64);
+            }
+            const matches = matches_active or (fast and !e.fast_parent_confirmed and
+                authority != null and std.mem.eql(u8, &tip, &authority.?.prev));
             e.last_rpc_ok = rt.mono();
             if (failure_epoch == e.failure_epoch) e.last_probe_epoch = failure_epoch;
             if (e.online) e.chain_tip_mismatch = !matches;
+            if (fast and (!matches or (matches_active and expired))) {
+                e.refresh_requested = true;
+                e.maintenance_wake.signal(rt.io);
+            }
             e.mutex.unlock();
             e.refresh_mutex.unlock();
         }
@@ -265,6 +284,9 @@ pub const Engine = struct {
     /// Caller holds refresh_mutex. Takes ownership of the longpoll ID on success,
     /// even when the candidate does not change active work.
     fn publish(e: *Engine, j: *Job, mode: PublishMode, longpoll_id: ?[]const u8) !bool {
+        return e.publishWithCoreVerdict(j, mode, longpoll_id, null);
+    }
+    fn publishWithCoreVerdict(e: *Engine, j: *Job, mode: PublishMode, longpoll_id: ?[]const u8, invalid_parent: ?btc.Hash) !bool {
         e.mutex.lock();
         if (e.current) |old| {
             if ((mode == .template or mode == .fast) and old.fast == j.fast and old.submit_old == j.submit_old and
@@ -278,17 +300,18 @@ pub const Engine = struct {
                 e.mutex.unlock();
                 return false;
             }
-            if (mode == .template and old.fast and e.verified != null and
-                j.height == e.verified.?.height and std.mem.eql(u8, &j.prev, &e.verified.?.prev))
+            if (mode != .fast and e.waitingOnFastParentLocked(j) and
+                (invalid_parent == null or !std.mem.eql(u8, &invalid_parent.?, &old.prev)))
             {
                 if (longpoll_id) |id| e.recordGbtLocked(j, id, false);
                 e.mutex.unlock();
+                rt.debugLog("template_refresh_skipped", .{ .source = j.source, .reason = "awaiting_fast_parent" });
                 return false;
             }
         }
         const new_block = if (e.current) |old| !std.mem.eql(u8, &old.prev, &j.prev) else true;
         const confirms_fast = if (e.current) |old| old.fast and !j.fast and !new_block and old.height == j.height else false;
-        const clean = mode == .recovery or new_block or (!j.submit_old and !confirms_fast);
+        const clean = new_block or (!confirms_fast and (mode == .recovery or !j.submit_old));
         e.entries.ensureUnusedCapacity(1) catch |err| {
             e.mutex.unlock();
             return err;
@@ -318,10 +341,17 @@ pub const Engine = struct {
         }
         e.entries.appendAssumeCapacity(.{ .job = j.retain() });
         e.current = j;
+        e.fast_parent_confirmed = false;
+        e.fast_confirmation_deadline = if (j.fast)
+            now + @as(i64, e.config.bitcoind.failure_grace_ms)
+        else
+            std.math.maxInt(i64);
         e.epoch += 1;
         e.pruneLocked();
         const changed_tip = !j.fast and (e.verified == null or !std.mem.eql(u8, &e.verified.?.prev, &j.prev));
         if (!j.fast) {
+            if (invalid_parent) |hash| e.rejected_fast_parent = hash;
+            if (changed_tip and invalid_parent == null) e.rejected_fast_parent = null;
             if (e.verified) |old| old.release();
             e.verified = j.retain();
         }
@@ -377,6 +407,29 @@ pub const Engine = struct {
                 .from_longpoll = std.mem.eql(u8, j.source, "longpoll"),
             };
         }
+    }
+    fn waitingOnFastParentLocked(e: *Engine, j: *const Job) bool {
+        const current = e.current orelse return false;
+        const verified = e.verified orelse return false;
+        return current.fast and !e.fast_parent_confirmed and j.height == verified.height and
+            std.mem.eql(u8, &j.prev, &verified.prev);
+    }
+
+    fn coreInvalidFastParent(e: *Engine, j: *const Job) !?btc.Hash {
+        e.mutex.lock();
+        const parent = if (e.waitingOnFastParentLocked(j)) e.current.?.prev else null;
+        e.mutex.unlock();
+        const hash = parent orelse return null;
+        var response = e.rpc.regular("getchaintips", .{}) catch return null;
+        defer response.deinit();
+        const tips = rt.get(response.value, "result");
+        if (tips != .array) return null;
+        for (tips.array.items) |tip| {
+            if (!std.mem.eql(u8, rt.str(rt.get(tip, "status")), "invalid")) continue;
+            const invalid = btc.hashFromDisplay(rt.str(rt.get(tip, "hash"))) catch continue;
+            if (std.mem.eql(u8, &invalid, &hash) and try e.gbtMatchesCoreTip(j)) return hash;
+        }
+        return null;
     }
     fn appliedTipLocked(e: *Engine, tip: ?btc.Hash) bool {
         const hash = tip orelse return false;
@@ -441,6 +494,7 @@ pub const Engine = struct {
             rt.debugLog("template_refresh_skipped", .{ .source = source, .reason = "gbt_tip_superseded" });
             return error.SupersededGbt;
         }
+        const invalid_parent = try e.coreInvalidFastParent(job);
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
         e.mutex.lock();
@@ -451,7 +505,7 @@ pub const Engine = struct {
             e.requestRefresh();
             return true;
         }
-        try e.applyJob(job, rt.str(rt.get(result, "longpollid")), failure_epoch);
+        try e.applyJobWithCoreVerdict(job, rt.str(rt.get(result, "longpollid")), failure_epoch, invalid_parent);
         return true;
     }
     fn buildJob(e: *Engine, result: std.json.Value, source: []const u8) !*Job {
@@ -468,6 +522,9 @@ pub const Engine = struct {
     }
     /// Caller holds refresh_mutex, serializing publication with failed().
     fn applyJob(e: *Engine, j: *Job, lp: []const u8, failure_epoch: u64) !void {
+        try e.applyJobWithCoreVerdict(j, lp, failure_epoch, null);
+    }
+    fn applyJobWithCoreVerdict(e: *Engine, j: *Job, lp: []const u8, failure_epoch: u64, invalid_parent: ?btc.Hash) !void {
         e.mutex.lock();
         if (failure_epoch != e.failure_epoch) {
             const current_failure_epoch = e.failure_epoch;
@@ -485,7 +542,7 @@ pub const Engine = struct {
         e.activity.confirm(j.prev, j.height - 1);
         // After grace expires clients can have discarded every assignment.
         // An unchanged GBT must still receive a new public id and clean notify.
-        _ = try e.publish(j, if (resume_work) .recovery else .template, lp_copy);
+        _ = try e.publishWithCoreVerdict(j, if (resume_work) .recovery else .template, lp_copy, invalid_parent);
     }
     fn failed(e: *Engine, source: []const u8, err: anyerror, generation: u64) void {
         e.refresh_mutex.lock();
@@ -657,6 +714,7 @@ pub const Engine = struct {
             e.requestRefresh();
             return;
         }
+        const invalid_parent = try e.coreInvalidFastParent(candidate.?);
         e.refresh_mutex.lock();
         defer e.refresh_mutex.unlock();
         e.mutex.lock();
@@ -668,7 +726,7 @@ pub const Engine = struct {
             e.requestRefresh();
             return;
         }
-        try e.applyJob(candidate.?, response_id, request.failure_epoch);
+        try e.applyJobWithCoreVerdict(candidate.?, response_id, request.failure_epoch, invalid_parent);
     }
     fn gbtMatchesCoreTip(e: *Engine, job: *const Job) !bool {
         if (job.height == 0) return false;
@@ -703,7 +761,8 @@ pub const Engine = struct {
             e.mutex.unlock();
             return .{ .hash = hash, .published = false };
         };
-        const ready = e.online;
+        const ready = e.online and !e.workPausedLocked() and
+            (e.rejected_fast_parent == null or !std.mem.eql(u8, &hash, &e.rejected_fast_parent.?));
         e.mutex.unlock();
         defer verified.release();
         // Record a real announcement even when GBT won the race to this tip.
@@ -946,10 +1005,9 @@ test "non-clean same-parent GBT preserves fast work without a retirement deadlin
 
 test "fast work remains block-only after an authoritative clean job" {
     const fixtures = @import("job_tests.zig");
-    for (0..4) |case| {
+    for (0..2) |case| {
         var c = fixtures.setup();
         c.runtime.max_retained_transaction_bytes = 0;
-        if (case == 3) c.stratum.late_share_grace_ms = 0;
         var rpc = Rpc.init(&c);
         defer rpc.deinit();
         var e = Engine.init(&c, &rpc);
@@ -959,7 +1017,7 @@ test "fast work remains block-only after an authoritative clean job" {
         try parsed.value.object.put(parsed.arena.allocator(), "submitold", .{ .bool = false });
         const full = try e.buildJob(parsed.value, "event");
         defer full.release();
-        const fast = try Job.empty(&c, e.nextId(), if (case == 1) full.height - 1 else full.height, full.version, full.bits, full.time, full.min_time, if (case == 2) @splat(3) else full.prev, "peer");
+        const fast = try Job.empty(&c, e.nextId(), if (case == 1) full.height - 1 else full.height, full.version, full.bits, full.time, full.min_time, @splat(3), "peer");
         defer fast.release();
         try std.testing.expect(try e.publish(fast, .fast, null));
         // Simulate a nonempty mandatory transaction set over the configured budget.

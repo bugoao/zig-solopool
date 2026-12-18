@@ -894,6 +894,7 @@ const Client = struct {
         c.mutex.unlock();
         if (!subscribed) return c.rejectShare(id, params, 25, "Not subscribed", "not_subscribed", null, null);
         if (!authorized) return c.rejectShare(id, params, 24, "Unauthorized", "unauthorized", null, null);
+        if (c.server.engine.workPaused()) return c.rejectShare(id, params, 21, "Stale job", "stale_job", null, null);
         if (params.len < 5 or params.len > 6) return c.rejectShare(id, params, 20, "Invalid submit parameters", "invalid_submit_parameters", null, null);
         for (params) |p| if (p != .string) return c.rejectShare(id, params, 20, "Submit fields must be strings", "invalid_submit_field_type", null, null);
         if (!std.mem.eql(u8, params[0].string, c.name.text())) return c.rejectShare(id, params, 24, "Worker mismatch", "worker_mismatch", null, null);

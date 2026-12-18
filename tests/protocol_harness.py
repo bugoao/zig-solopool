@@ -15,6 +15,7 @@ class RpcProxy:
     def __init__(self, rpc):
         self.reject_submissions = threading.Event()
         self.reject_templates = threading.Event()
+        self.reject_tip_probe = threading.Event()
         self.count_lock = threading.Lock()
         self.regular_gbt_calls = 0
         self.calls = Counter()
@@ -69,6 +70,8 @@ class RpcProxy:
                         raise RuntimeError("Injected submission outage")
                     if not is_submit and proxy.reject_templates.is_set():
                         raise RuntimeError("Injected template RPC outage")
+                    if method == "getbestblockhash" and proxy.reject_tip_probe.is_set():
+                        raise RuntimeError("Injected tip probe outage")
                     if method == "getnetworkhashps":
                         with proxy.count_lock:
                             proxy.network_hashrate_params.append(tuple(params))

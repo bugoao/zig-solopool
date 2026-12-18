@@ -145,11 +145,11 @@ def check_invalidated_longpoll(core, pool, proxy, gate, evidence):
         block = core.rpc("generatetoaddress", 1, core.payout)[0]
         assert stale.arrived.wait(5) and stale.result["previousblockhash"] == block
         core.rpc("invalidateblock", block)
-        before = pool.get("/api/stats")["job"]["jobId"]
         offset = (pool.directory / "pool.log").stat().st_size
         stale.release.set()
         wait_for_log(pool, offset, "template_refresh_skipped", "source=longpoll", "reason=gbt_tip_superseded")
-        assert pool.get("/api/stats")["job"]["jobId"] == before
+        # A fresh direct GBT on the valid branch can update the job ID.
+        assert pool.get("/api/stats")["job"]["height"] < stale.result["height"]
     core.rpc("reconsiderblock", block)
     until(lambda: pool.get("/api/stats")["job"]["height"] == stale.result["height"],
           description="authoritative GBT after restoring the invalidated block")
@@ -291,6 +291,7 @@ def run(args):
         proxy.reject_network_hashrate.set()
         publisher = EventPublisher()
         config = core.config()
+        assert not config["p2p"]["enabled"]
         config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}",
                                   rpc_timeout_ms=5000, failure_grace_ms=2400, zmq_block_urls=[publisher.url])
         pool = Pool(args.pool, evidence.directory / "pool", config, duration=90)

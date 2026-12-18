@@ -421,6 +421,19 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked)
         fake_peer.send_remainder(compact_remainder)
         late_share, _, _, _ = miner.solve(takeover_job, extra_seed=44, want_block=False)
         child, child_hash, _, _ = miner.solve(takeover_job, extra_seed=45)
+        before_probe = proxy.call_count("getbestblockhash")
+        before_gbt = proxy.regular_gbt_calls
+        proxy.reject_tip_probe.set()
+        try:
+            until(lambda: proxy.call_count("getbestblockhash") > before_probe and
+                  proxy.regular_gbt_calls > before_gbt,
+                  timeout=4, description="probe failure triggers old Core GBT refresh")
+        finally:
+            proxy.reject_tip_probe.clear()
+        until(lambda: "reason=awaiting_fast_parent" in (pool.directory / "pool.log").read_text(errors="replace"),
+              timeout=3, description="old GBT suppressed")
+        assert public("/api/stats")["job"]["jobId"] == int(takeover_job[0], 16)
+        assert rpc("getbestblockhash") == Miner.previous_hash(current)
         proxy.template_transform = lambda gbt: dict(gbt, submitold=False) if gbt["previousblockhash"] == takeover_hash else gbt
         submitted = rpc("submitblock", (takeover_header + b"\x01" + witness_coinbase(cb)).hex())
         assert submitted is None, submitted
