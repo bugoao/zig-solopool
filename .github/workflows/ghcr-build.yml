@@ -66,7 +66,7 @@ jobs:
           images: ${{ steps.image.outputs.name }}
           flavor: latest=false
           tags: |
-            type=raw,value=latest,enable=${{ steps.image.outputs.latest }}
+            type=raw,value=latest
             type=sha,prefix=sha-
             type=ref,event=tag
             type=semver,pattern={{version}}
