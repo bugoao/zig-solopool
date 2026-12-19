@@ -33,8 +33,7 @@ class CollectionTests(unittest.TestCase):
                 "logging-case/result.json": '{"status":"passed"}',
                 "docker-runtime-case/result.json": '{"status":"passed"}',
                 "extranonce-case/result.json": '{"status":"passed"}',
-                "state-compat-case/result.json": '{"status":"passed"}',
-                "config-conversion-case.json": '{"status":"passed"}',
+                "config-validation-20261219-000000.json": '{"status":"passed"}',
                 "ci-logs/unit.log": "public CI test log",
                 "regtest-case/config.local.json": "PRIVATE_CREDENTIALS",
                 "stratum-recovery-case/config.local.json": "PRIVATE_CREDENTIALS",
@@ -56,10 +55,12 @@ class CollectionTests(unittest.TestCase):
                 destination = root / "artifacts/ci-evidence"
                 ci.collect(destination)
                 manifest = json.loads((destination / "manifest.json").read_text())
-                self.assertEqual(len(manifest["files"]), 12)
+                self.assertEqual(len(manifest["files"]), 11)
+                self.assertIn("config-validation-20261219-000000.json",
+                              {entry["file"] for entry in manifest["files"]})
                 self.assertFalse(any("PRIVATE_" in path.read_text() for path in destination.rglob("*") if path.is_file()))
                 ci.collect(destination)
-                self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 12)
+                self.assertEqual(len(json.loads((destination / "manifest.json").read_text())["files"]), 11)
             finally:
                 ci.ROOT = old_root
 

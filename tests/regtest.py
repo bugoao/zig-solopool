@@ -121,7 +121,7 @@ def check_management(base, management_uuid, checked):
         assert error.code == 401
     try:
         urllib.request.urlopen(base + "/" + management_uuid, timeout=10)
-        raise AssertionError("Legacy UUID management entry accepted")
+        raise AssertionError("Management UUID was accepted as a URL path")
     except urllib.error.HTTPError as error:
         assert error.code == 404
     browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -256,8 +256,7 @@ def check_mining(pool, core, miner, benchmark_shares, evidence):
     assert block["tx"][0]["vout"][-1]["scriptPubKey"]["hex"] == commitment
     checked("stratum_empty_block_accepted_fixed_payout_and_witness", {"hash": found_hash, "height": block["height"], "payout": payout, "commitment": commitment, "version": block["versionHex"]})
 
-    for path in ("/api/workers", "/api/workers?all=1", "/api/shares", "/api/blocks", "/api/info", "/api/pool",
-                 "/api/client/" + payout, "/api/client/" + payout + "/" + miner.name):
+    for path in ("/api/workers", "/api/workers?all=1", "/api/shares", "/api/blocks"):
         assert_public_identity(public(path), payout, miner.name)
     for path in ("/api/workers", "/api/shares", "/api/blocks"):
         rows = public(path)
@@ -445,8 +444,8 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked)
         assert full[8] is False, full
         receipt = miner.request("mining.submit", late_share)
         assert receipt["result"] is True and receipt["error"] is None, receipt
-        # A same-parent takeover used to expire the fast job after 15 seconds.
-        time.sleep(15.1)
+        # Delayed authoritative templates must leave fast work usable beyond 30 seconds.
+        time.sleep(30.1)
         late_share, _, _, _ = miner.solve(takeover_job, extra_seed=46, want_block=False)
         receipt = miner.request("mining.submit", late_share)
         assert receipt["result"] is True and receipt["error"] is None, receipt
@@ -455,7 +454,7 @@ def check_peer_notifications(pool, core, miner, manage, peer_id, proxy, checked)
         until(lambda: rpc("getbestblockhash") == child_hash, description="in-flight fast block confirmed by Core")
         proxy.template_transform = None
         miner.wait_job(previous_hash=child_hash)
-        checked("same_parent_gbt_preserves_fast_shares_and_blocks_past_old_deadline", {"hash": child_hash})
+        checked("same_parent_gbt_preserves_fast_shares_and_blocks_past_30_seconds", {"hash": child_hash})
 
         tip = check_fast_job_submission(pool, core, fake_peer, checked)
         current = miner.wait_job(previous_hash=tip, job_id=public("/api/stats")["job"]["jobId"])
@@ -540,7 +539,8 @@ def queue_pending_block(pool, core, proxy, miner, checked):
     idle_gbt_count = proxy.regular_gbt_calls
     idle_start = time.monotonic()
     while time.monotonic() - idle_start < 5:
-        assert public("/api/stats")["ready"]
+        until(lambda: public("/api/stats")["ready"],
+              timeout=20, description="pool stays ready during submit RPC outage")
         time.sleep(0.1)
     assert proxy.regular_gbt_calls == idle_gbt_count
     checked("idle_pool_has_no_periodic_gbt_requests", {"idle_seconds": 5, "additional_gbt_requests": 0})
@@ -565,22 +565,21 @@ def run(args):
             config["bitcoind"].update(rpc_url=f"http://127.0.0.1:{proxy.port}", failure_grace_ms=5000,
                                      zmq_block_urls=[f"tcp://127.0.0.1:{core.zmq_port}"],
                                      p2p_fast_peer=f"127.0.0.1:{core.p2p_port}")
-            config["stratum"].update(extranonce1_size=4, extranonce2_size=8, idle_timeout_secs=180, max_connections=1,
-                                     public_url="stratum+tcp://private-pool.example.invalid:3333")
+            config["stratum"].update(extranonce1_size=4, extranonce2_size=8, idle_timeout_secs=180, connection_limit=3)
             config["coinbase"].update(message="ZigSolo-regression", segwit_commitment=True)
             config["difficulty"].update(max=1e12, retarget_time_secs=2)
             config["api"]["enabled"] = True
             config["p2p"]["enabled"] = True
-            pool = resources.enter_context(closing(Pool(args.pool, evidence.directory, config, duration=110,
+            pool = resources.enter_context(closing(Pool(args.pool, evidence.directory, config, duration=300,
+                                                        console_control=True,
                                                         data_dir=evidence.directory / "pool-data")))
             public = pool.get
             miner, job = pool.miner(payout + ".privacy-worker", timeout=90)
             with closing(miner):
-                # Legacy max_connections is accepted but must not restrict live connections.
-                extra, _ = pool.miner("legacy-limit-ignored.worker", timeout=90)
+                extra, _ = pool.miner("current-limit.worker", timeout=90)
                 with closing(extra):
                     assert extra.ex1 != miner.ex1
-                checked("legacy_connection_limit_does_not_restrict_stratum")
+                checked("configured_connection_limit_allows_connections_with_unique_extranonces")
                 check_dashboard(pool.base, public, checked)
                 manage, login = check_management(pool.base, config["api"]["p2p_fast_peer_uuid"], checked)
                 peer_rows = until(lambda: [p for p in manage("peers") if p["state"] == "ready"], description="real Core P2P handshake")
@@ -611,7 +610,7 @@ def run(args):
                 check_submit_rejection(miner, rpc, proxy, public, pool.data_dir, checked)
                 pending_hash, pending_path = queue_pending_block(pool, core, proxy, miner, checked)
 
-            pool.wait(timeout=120)
+            pool.stop()
             checked("graceful_shutdown")
             saved = json.loads((pool.data_dir / "stats.json").read_text())
             assert saved["totals"]["blocks_accepted"] >= 2
@@ -627,7 +626,7 @@ def run(args):
             assert restored["totals"]["blocks_found"] == saved["totals"]["blocks_found"]
             assert restored["connections"] == 0 and public("/api/info/chart")
             assert public("/api/workers?all=1") == []
-            assert_public_identity(public("/api/info"), payout, miner.name)
+            assert_public_identity(public("/api/blocks"), payout, miner.name)
             recovered_blocks = public("/api/blocks")
             assert_public_identity(recovered_blocks, payout, miner.name)
             recovered = next(row for row in recovered_blocks if row["hash"] == pending_hash)

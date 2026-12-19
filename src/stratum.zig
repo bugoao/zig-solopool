@@ -817,7 +817,7 @@ const Client = struct {
                 return c.reject(id, 24, "Already authorized");
             }
             c.name = Label.init(p[0].string);
-            c.server.stats.connect(c.id, c.name.text(), c.agent.text(), c.ex1_hex.text(), c.diff) catch |err| {
+            c.server.stats.connect(c.id, c.agent.text(), c.ex1_hex.text(), c.diff) catch |err| {
                 c.mutex.unlock();
                 return err;
             };
@@ -1018,7 +1018,7 @@ test "Stratum poller allocation failure requests process shutdown" {
 test "extranonce leasing continues beyond 4096 registered connections" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
-    const config: Config = .{ .stratum = .{ .extranonce1_size = 2, .max_connections = 1 } };
+    const config: Config = .{ .stratum = .{ .extranonce1_size = 2, .connection_limit = 1 } };
     var server = Server.init(&config, undefined, undefined, undefined);
     defer server.deinit();
     const clients = try rt.alloc.alloc(Client, 5000);

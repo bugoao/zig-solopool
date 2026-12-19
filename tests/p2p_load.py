@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +13,7 @@ from matrix_support import Evidence
 from p2p_harness import PeerServer
 
 
-def sample(core, work, binary, peers, seconds, overview):
+def sample(core, work, binary, peers, seconds):
     config = core.config()
     config["log_level"] = "info"
     config["p2p"]["enabled"] = True
@@ -23,7 +22,7 @@ def sample(core, work, binary, peers, seconds, overview):
     try:
         pool.manage("peers/import", "POST", [peer.endpoint for peer in peers])
         until(lambda: all(peer.ready.is_set() for peer in peers), description="all flapping peers attempted handshake")
-        files = [work / "data" / name for name in ("p2p-fast-addresses.json", "p2p-fast-auto.json", "p2p-fast-peers.json")]
+        files = [work / "data" / name for name in ("p2p-fast-addresses.json", "p2p-fast-auto.json")]
         versions = [{path.stat().st_mtime_ns} for path in files]
         started = time.perf_counter()
 
@@ -38,7 +37,7 @@ def sample(core, work, binary, peers, seconds, overview):
             return time.perf_counter()
 
         times = []
-        routes = ("overview",) if overview else ("peers", "auto")
+        routes = ("overview",)
         with ThreadPoolExecutor(max_workers=4 * len(routes)) as workers:
             while time.perf_counter() - started < seconds:
                 cycle = time.perf_counter()
@@ -54,9 +53,8 @@ def sample(core, work, binary, peers, seconds, overview):
         pool.stop()
         logs = (work / "pool.log").read_text(encoding="utf-8").splitlines()
         return {
-            "page_refresh": percentiles(times), "requests_per_page": 1 if overview else 2,
+            "page_refresh": percentiles(times), "requests_per_page": 1,
             "state_writes_observed": len(versions[0]) - 1, "candidate_writes_observed": len(versions[1]) - 1,
-            "mirror_writes_observed": len(versions[2]) - 1,
             "peer_lifecycle_info_lines": sum(bool(re.search(r" INFO p2p fast (?:configured )?peer ", line)) for line in logs),
             "startup_summaries": sum(" INFO p2p manager started " in line for line in logs),
         }
@@ -66,23 +64,17 @@ def sample(core, work, binary, peers, seconds, overview):
 
 def run(args):
     parameters = {"seconds_per_build": args.seconds, "flapping_peers": 4, "concurrent_clients": 4}
-    if args.baseline:
-        parameters["baseline_sha256"] = hashlib.sha256(args.baseline.read_bytes()).hexdigest()
     evidence = Evidence("p2p-load", args.pool, parameters)
     core = None
     peers = []
     try:
         core = Core(evidence.directory, args.bitcoind)
         peers = [PeerServer(fault="bad_ping") for _ in range(4)]
-        if args.baseline:
-            baseline = sample(core, evidence.directory / "baseline", args.baseline, peers, args.seconds, False)
-            evidence.check("baseline_flapping_peers_and_two_route_refresh", baseline)
-            core.drain_longpolls()
         before = [peer.connections for peer in peers]
-        final = sample(core, evidence.directory / "final", args.pool, peers, args.seconds, True)
+        final = sample(core, evidence.directory / "final", args.pool, peers, args.seconds)
         assert all(peer.connections - count > 2 for peer, count in zip(peers, before))
         assert final["peer_lifecycle_info_lines"] == 0 and final["startup_summaries"] == 1
-        assert final["state_writes_observed"] == final["candidate_writes_observed"] == final["mirror_writes_observed"] == 0
+        assert final["state_writes_observed"] == final["candidate_writes_observed"] == 0
         evidence.check("single_route_refresh_quiet_info_and_no_idle_state_writes_during_reconnects", final)
         return evidence.finish()
     except BaseException as error:
@@ -97,7 +89,6 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pool", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path)
     parser.add_argument("--bitcoind", type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=16)
     raise SystemExit(0 if run(parser.parse_args()) else 1)

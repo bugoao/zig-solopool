@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "proxy-auth-", "extended-", "extranonce-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "stratum-io-", "stratum-recovery-", "submit-recovery-", "logging-", "state-compat-", "large-mempool-", "docker-runtime-", "browser-")
+REPORT_PREFIXES = ("regtest-", "rpc-readiness-", "proxy-auth-", "extended-", "extranonce-", "shutdown-", "zmtp-", "p2p-", "mask-", "fanout-", "stratum-io-", "stratum-recovery-", "submit-recovery-", "logging-", "config-validation-", "large-mempool-", "docker-runtime-", "browser-")
 
 
 def digest(path):
@@ -136,7 +136,7 @@ def collect(destination):
         relative = path.relative_to(source)
         allowed = (path.name == "result.json" and len(relative.parts) == 2 and relative.parts[0].startswith(REPORT_PREFIXES))
         allowed = allowed or (len(relative.parts) == 1 and
-            ((path.name.endswith("-latest.json") and path.name.startswith(REPORT_PREFIXES)) or path.name.startswith(("config-conversion-", "deployment-"))))
+            ((path.name.endswith("-latest.json") and path.name.startswith(REPORT_PREFIXES)) or path.name.startswith(("config-validation-", "deployment-"))))
         allowed = allowed or (len(relative.parts) == 2 and relative.parts[0] == "ci-logs")
         if not allowed: continue
         target = destination / relative
@@ -167,9 +167,9 @@ def main(args):
         run([zig, "build", "-Doptimize=fast", "-p", "zig-out/release-fast"], "fast-build")
         run([zig, "build", "-Dtarget=x86_64-linux-musl", "-Doptimize=fast", "-p", "zig-out/linux"], "linux-cross-build")
     elif args.stage == "protocol":
-        for script in ("config_conversion", "proxy_auth", "log_output", "state_compat", "rpc_readiness", "stratum_io", "stratum_recovery", "submit_recovery", "regtest", "p2p_management", "p2p_matrix", "p2p_load", "mask_matrix", "extended", "large_mempool"):
+        for script in ("config_validation", "proxy_auth", "log_output", "rpc_readiness", "stratum_io", "stratum_recovery", "submit_recovery", "regtest", "p2p_management", "p2p_matrix", "p2p_load", "mask_matrix", "extended", "large_mempool"):
             command = [sys.executable, ROOT / "tests" / (script + ".py"), "--pool", binary]
-            if script != "config_conversion": command += ["--bitcoind", bitcoin]
+            if script != "config_validation": command += ["--bitcoind", bitcoin]
             run(command, script)
     elif args.stage == "container":
         if not sys.platform.startswith("linux"):

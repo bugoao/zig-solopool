@@ -115,11 +115,11 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
 
     const fallbacks = await page.evaluate(() => {
       const savedState = state, savedTab = tab;
-      const legacy = { name: "bc1qprivateaddress.worker", worker: "bc1qprivateaddress.worker", sessionId: 12345 };
+      const unrecognized = { name: "private.worker", identifier: "private.worker", internalId: 12345 };
       const rendered = [];
       try {
         for (const view of ["workers", "shares", "blocks"]) {
-          state = { workers: [legacy], shares: [legacy], blocks: [legacy] };
+          state = { workers: [unrecognized], shares: [unrecognized], blocks: [unrecognized] };
           tab = view;
           render();
           rendered.push(document.querySelector("#tbody tr").cells[view === "blocks" ? 2 : 0].textContent);
@@ -129,7 +129,7 @@ const { chromium } = require(process.env.SOLOPOOL_PLAYWRIGHT_MODULE || "playwrig
     });
     assert.deepEqual(fallbacks, ["Unknown", "Unknown", "Unknown"]);
     await page.locator('[data-tab="workers"]').click();
-    results.push("missing_identity_never_falls_back_to_private_legacy_fields");
+    results.push("missing_identity_does_not_expose_unrecognized_fields");
 
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

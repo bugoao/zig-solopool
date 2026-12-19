@@ -39,8 +39,7 @@ const Candidate = struct {
     waiting_parent: ?btc.Hash = null,
     terminal: enum { none, accepted, archived } = .none,
 };
-// Legacy pending files may contain a username; never use it as public identity.
-const Saved = struct { version: u32 = 1, block: []const u8, height: u32, worker: []const u8 = "", identity: metrics.Identity = .{}, attempts: u32 = 0, reason: ?[]const u8 = null };
+const Saved = struct { version: u32 = 1, block: []const u8, height: u32, identity: metrics.Identity, attempts: u32 = 0, reason: ?[]const u8 = null };
 
 const Outcome = union(enum) { accepted, retry: []const u8, rejected: []const u8 };
 fn classify(result: std.json.Value) !Outcome {

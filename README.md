@@ -15,7 +15,7 @@
 - Web 控制台、P2P 新区块动态和 UUID 认证的节点管理。
 - Windows / Linux 本地回归脚本，使用 Bitcoin Core regtest 验证区块接收与故障恢复。
 
-矿池程序仅依赖 Zig 标准库。Python 用于安装工具链、配置转换和测试，不是生产程序的运行依赖。
+矿池程序仅依赖 Zig 标准库。Python 用于安装工具链和测试，不是生产程序的运行依赖。
 
 ## 环境要求
 
@@ -104,7 +104,7 @@ CLI 支持 `--config PATH`、`--check-config`、`--version`，以及在指定秒
 
 | 文档 | 内容 |
 | --- | --- |
-| [配置指南](docs/CONFIGURATION.md) | RPC、收款、Stratum、VarDiff、P2P、存储和配置转换 |
+| [配置指南](docs/CONFIGURATION.md) | RPC、收款、Stratum、VarDiff、P2P 和存储 |
 | [架构设计](docs/ARCHITECTURE.md) | 作业生命周期、share 热路径、故障恢复和模块职责 |
 | [部署与运维](deploy/README.md) | Linux 二进制、systemd、Docker Compose、备份与升级 |
 | [HTTPS 与反向代理](deploy/REVERSE-PROXY.md) | 外部 Origin、代理 Host、管理登录和 cookie |

@@ -53,7 +53,7 @@ def run(args):
     if args.miners < 2:
         raise ValueError("Use at least two miners")
     evidence = Evidence("stratum-io", args.pool, {
-        "miners": args.miners, "baseline": args.baseline,
+        "miners": args.miners,
         "platform": os.name, "measurement": "native process RSS and OS thread count"})
     core = pool = None
     miners = []
@@ -61,7 +61,7 @@ def run(args):
         core = Core(evidence.directory, args.bitcoind)
         config = core.config()
         config["log_level"] = "warn"
-        config["stratum"].update(idle_timeout_secs=0, max_connections=1)
+        config["stratum"].update(idle_timeout_secs=0, connection_limit=args.miners)
         config["runtime"] = {"stats_interval_secs": 3600}
         pool = Pool(args.pool, evidence.directory / "pool", config, duration=180)
         pid = pool.process.pid
@@ -77,8 +77,7 @@ def run(args):
         assert len(pool.get("/api/workers")) == args.miners
         after = {"rss_bytes": rss(pid), "threads": threads(pid)}
         evidence.check("all_miners_authorized_with_unique_extranonces", {"miners": args.miners})
-        if not args.baseline:
-            assert after["threads"] <= before["threads"] + 8, (before, after)
+        assert after["threads"] <= before["threads"] + 8, (before, after)
         evidence.check("thread_and_memory_sample", {
             "before": before, "after": after,
             "thread_delta": after["threads"] - before["threads"],
@@ -124,7 +123,6 @@ if __name__ == "__main__":
     parser.add_argument("--pool", type=Path, default=ROOT / "zig-out/release-fast/bin" / ("zig-solopool.exe" if os.name == "nt" else "zig-solopool"))
     parser.add_argument("--bitcoind", type=Path, default=Path(r"C:\Program Files\Bitcoin\daemon\bitcoind.exe"))
     parser.add_argument("--miners", type=int, default=512)
-    parser.add_argument("--baseline", action="store_true", help="Record the old binary without enforcing constant thread count")
     options = parser.parse_args()
     options.pool, options.bitcoind = options.pool.resolve(), options.bitcoind.resolve()
     raise SystemExit(0 if run(options) else 1)

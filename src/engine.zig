@@ -44,7 +44,6 @@ pub const Engine = struct {
     failure_epoch: u64 = 0,
     online: bool = false,
     chain_tip_mismatch: bool = false,
-    fast_confirmation_deadline: i64 = std.math.maxInt(i64),
     fast_parent_confirmed: bool = false,
     rejected_fast_parent: ?btc.Hash = null,
     failure_since: ?i64 = null,
@@ -115,7 +114,7 @@ pub const Engine = struct {
         return e.current != null and (e.online or (e.failure_since != null and rt.mono() - e.failure_since.? < e.config.bitcoind.failure_grace_ms));
     }
     fn workPausedLocked(e: *Engine) bool {
-        return e.chain_tip_mismatch or rt.mono() >= e.fast_confirmation_deadline;
+        return e.chain_tip_mismatch;
     }
     pub fn workPaused(e: *Engine) bool {
         e.mutex.lock();
@@ -216,17 +215,15 @@ pub const Engine = struct {
             const authority = e.verified;
             const matches_active = active != null and std.mem.eql(u8, &tip, &active.?.prev);
             const fast = active != null and active.?.fast;
-            const expired = rt.mono() >= e.fast_confirmation_deadline;
             if (fast and matches_active) {
                 e.fast_parent_confirmed = true;
-                if (!expired) e.fast_confirmation_deadline = std.math.maxInt(i64);
             }
             const matches = matches_active or (fast and !e.fast_parent_confirmed and
                 authority != null and std.mem.eql(u8, &tip, &authority.?.prev));
             e.last_rpc_ok = rt.mono();
             if (failure_epoch == e.failure_epoch) e.last_probe_epoch = failure_epoch;
             if (e.online) e.chain_tip_mismatch = !matches;
-            if (fast and (!matches or (matches_active and expired))) {
+            if (fast and !matches) {
                 e.refresh_requested = true;
                 e.maintenance_wake.signal(rt.io);
             }
@@ -288,6 +285,7 @@ pub const Engine = struct {
     }
     fn publishWithCoreVerdict(e: *Engine, j: *Job, mode: PublishMode, longpoll_id: ?[]const u8, invalid_parent: ?btc.Hash) !bool {
         e.mutex.lock();
+        const rpc_grace_expired = !e.availableLocked();
         if (e.current) |old| {
             if ((mode == .template or mode == .fast) and old.fast == j.fast and old.submit_old == j.submit_old and
                 std.mem.eql(u8, &old.fingerprint, &j.fingerprint))
@@ -300,7 +298,7 @@ pub const Engine = struct {
                 e.mutex.unlock();
                 return false;
             }
-            if (mode != .fast and e.waitingOnFastParentLocked(j) and
+            if (mode != .fast and e.waitingOnFastParentLocked(j) and !rpc_grace_expired and
                 (invalid_parent == null or !std.mem.eql(u8, &invalid_parent.?, &old.prev)))
             {
                 if (longpoll_id) |id| e.recordGbtLocked(j, id, false);
@@ -311,7 +309,8 @@ pub const Engine = struct {
         }
         const new_block = if (e.current) |old| !std.mem.eql(u8, &old.prev, &j.prev) else true;
         const confirms_fast = if (e.current) |old| old.fast and !j.fast and !new_block and old.height == j.height else false;
-        const clean = new_block or (!confirms_fast and (mode == .recovery or !j.submit_old));
+        const clean = new_block or (mode == .recovery and rpc_grace_expired) or
+            (!confirms_fast and (mode == .recovery or !j.submit_old));
         e.entries.ensureUnusedCapacity(1) catch |err| {
             e.mutex.unlock();
             return err;
@@ -342,10 +341,6 @@ pub const Engine = struct {
         e.entries.appendAssumeCapacity(.{ .job = j.retain() });
         e.current = j;
         e.fast_parent_confirmed = false;
-        e.fast_confirmation_deadline = if (j.fast)
-            now + @as(i64, e.config.bitcoind.failure_grace_ms)
-        else
-            std.math.maxInt(i64);
         e.epoch += 1;
         e.pruneLocked();
         const changed_tip = !j.fast and (e.verified == null or !std.mem.eql(u8, &e.verified.?.prev, &j.prev));
@@ -1001,6 +996,38 @@ test "non-clean same-parent GBT preserves fast work without a retirement deadlin
         try std.testing.expectEqual(WorkStatus.live, e.workStatus(fast.id));
         try std.testing.expectEqual(std.math.maxInt(i64), e.entries.items[e.entries.items.len - 3].expires);
     }
+}
+
+test "fast work has no confirmation timeout and expired RPC recovery accepts verified old-tip GBT" {
+    const fixtures = @import("job_tests.zig");
+    var c = fixtures.setup();
+    c.bitcoind.failure_grace_ms = 500;
+    var rpc = Rpc.init(&c);
+    defer rpc.deinit();
+    var e = Engine.init(&c, &rpc);
+    defer e.deinit();
+    var notification: TestNotification = .{};
+    e.notify_context = &notification;
+    e.notify = TestNotification.capture;
+    var parsed = try fixtures.template();
+    defer parsed.deinit();
+    try e.applyResponse(parsed.value, "startup", e.failure_epoch);
+    const full = e.current.?;
+    const fast = try Job.empty(&c, e.nextId(), full.height + 1, full.version, full.bits, full.time, full.min_time, full.prev, "peer");
+    defer fast.release();
+    try std.testing.expect(try e.publish(fast, .fast, null));
+
+    try std.testing.expect(!e.workPaused());
+    try std.testing.expect(e.live(fast.id));
+    try std.testing.expectEqual(fast.id, notification.job_id);
+
+    e.online = false;
+    e.failure_since = rt.mono() - 501;
+    try std.testing.expect(e.acquire() == null);
+    try e.applyResponse(parsed.value, "rpc_retry", e.failure_epoch);
+    try std.testing.expect(e.current.? != fast);
+    try std.testing.expectEqual(TestNotification{ .job_id = e.current.?.id, .clean = true }, notification);
+    try std.testing.expectEqual(WorkStatus.block_only, e.workStatus(fast.id));
 }
 
 test "fast work remains block-only after an authoritative clean job" {

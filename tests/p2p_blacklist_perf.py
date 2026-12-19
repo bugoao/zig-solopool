@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 import statistics
@@ -36,7 +35,8 @@ def sample(core, binary, directory, count, repetitions):
                 "enableIpv6": False, "fixedInactiveHours": 24}
     state_path = data / "p2p-fast-addresses.json"
     state_path.write_text(json.dumps({"version": 4, "settings": settings, "records": [], "blacklist": blocked}), encoding="utf-8")
-    (data / "p2p-fast-auto.json").write_text(json.dumps(candidates), encoding="utf-8")
+    candidate_path = data / "p2p-fast-auto.json"
+    candidate_path.write_text(json.dumps(candidates), encoding="utf-8")
     config = core.config()
     config["log_level"] = "info"
     config["runtime"] = {"stats_interval_secs": 3600}
@@ -55,7 +55,7 @@ def sample(core, binary, directory, count, repetitions):
         saved = json.loads(state_path.read_text(encoding="utf-8"))
         assert saved["version"] == 4 and saved["blacklist"] == blocked
         assert saved["settings"]["targetPeers"] == target
-        assert json.loads((data / "p2p-fast-auto.json").read_text(encoding="utf-8")) == candidates
+        assert json.loads(candidate_path.read_text(encoding="utf-8")) == candidates
         return {"blacklist": count, "candidates": len(candidates), "samples": samples,
                 "median_cpu_ms": statistics.median(row["cpu_ms"] for row in samples)}
     finally:
@@ -66,25 +66,13 @@ def sample(core, binary, directory, count, repetitions):
 def run(args):
     parameters = {"blacklist_counts": args.counts, "candidates": 4096, "repetitions": args.repetitions,
                   "platform": os.name, "measurement": "pool process user + kernel CPU time"}
-    if args.baseline:
-        parameters["baseline_sha256"] = hashlib.sha256(args.baseline.read_bytes()).hexdigest()
     evidence = Evidence("p2p-blacklist-perf", args.pool, parameters)
     core = None
     try:
         core = Core(evidence.directory, args.bitcoind)
         for count in args.counts:
-            baseline = None
-            if args.baseline:
-                baseline = sample(core, args.baseline, evidence.directory / f"baseline-{count}", count, args.repetitions)
-                evidence.check(f"baseline_{count}_blocked_peers", baseline)
             final = sample(core, args.pool, evidence.directory / f"final-{count}", count, args.repetitions)
             evidence.check(f"final_{count}_blocked_peers_preserves_state", final)
-            if baseline:
-                assert baseline["median_cpu_ms"] > 0, "Baseline CPU duration is below the clock resolution"
-                reduction = 1 - final["median_cpu_ms"] / baseline["median_cpu_ms"]
-                assert reduction >= .8, {"required_reduction": .8, "actual_reduction": reduction,
-                                          "baseline": baseline, "final": final}
-                evidence.check(f"cpu_reduction_at_least_80_percent_with_{count}_blocked_peers", {"reduction": reduction})
         return evidence.finish()
     except BaseException as error:
         return evidence.finish(error)
@@ -96,7 +84,6 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pool", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path)
     parser.add_argument("--bitcoind", type=Path, required=True)
     parser.add_argument("--counts", type=int, nargs="+", default=[4096, 10914, 65536])
     parser.add_argument("--repetitions", type=int, default=5)

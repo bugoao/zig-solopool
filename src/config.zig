@@ -8,8 +8,6 @@ pub const Config = struct {
         listen_port: u16 = 3333,
         extranonce1_size: u8 = 4,
         extranonce2_size: u8 = 8,
-        // Accepted only for compatibility with old configs; the value is ignored.
-        max_connections: ?u64 = null,
         connection_limit: u32 = 1024,
         max_message_bytes: u32 = 65536,
         send_queue_capacity: u32 = 64,
@@ -17,7 +15,6 @@ pub const Config = struct {
         clean_broadcast_timeout_ms: u32 = 1500,
         late_share_grace_ms: u32 = 2000,
         idle_timeout_secs: u32 = 60,
-        public_url: []const u8 = "",
     } = .{},
     bitcoind: struct {
         rpc_url: []const u8 = "http://127.0.0.1:8332",
@@ -35,17 +32,7 @@ pub const Config = struct {
     api: struct { enabled: bool = true, listen_addr: []const u8 = "127.0.0.1", listen_port: u16 = 7152, public_origin: ?[]const u8 = null, p2p_fast_peer_uuid: ?[]const u8 = null } = .{},
     p2p: struct { enabled: bool = true, auto_enabled: bool = true, target_peers: u16 = 30, inactive_hours: u16 = 24, fixed_inactive_hours: u16 = 24, enable_ipv6: bool = false, discovery_seeds: []const []const u8 = &.{}, allow_regtest_fast: bool = true, regtest_discovery: bool = false } = .{},
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
-        return std.json.parseFromSlice(Config, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
-            if (err != error.UnknownField) return err;
-            // Accept the removed fast-job timeout in existing config files.
-            var old = try std.json.parseFromSlice(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
-            errdefer old.deinit();
-            if (old.value != .object) return err;
-            const node = old.value.object.getPtr("bitcoind") orelse return err;
-            if (node.* != .object or !node.object.orderedRemove("p2p_fast_job_timeout_ms")) return err;
-            const config = try std.json.parseFromValueLeaky(Config, old.arena.allocator(), old.value, .{});
-            return .{ .arena = old.arena, .value = config };
-        };
+        return std.json.parseFromSlice(Config, a, bytes, .{ .allocate = .alloc_always });
     }
     pub fn chain(c: *const Config) !addr.Network {
         if (std.mem.eql(u8, c.network, "mainnet") or std.mem.eql(u8, c.network, "bitcoin")) return .mainnet;
@@ -103,19 +90,17 @@ pub const Difficulty = struct {
     }
 };
 
-test "only mainnet requires SegWit coinbase commitment in the configuration" {
+test "mainnet names require SegWit coinbase commitment" {
     var c: Config = .{
         .bitcoind = .{ .rpc_user = "test", .rpc_password = "test" },
         .coinbase = .{ .address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" },
     };
     try c.validate();
-    for ([_][]const u8{ "mainnet", "bitcoin" }) |name| {
-        c.network = name;
-        c.coinbase.segwit_commitment = false;
-        try std.testing.expectError(error.MainnetRequiresSegwitCommitment, c.validate());
-        c.coinbase.segwit_commitment = true;
-        try c.validate();
-    }
+    c.network = "mainnet";
+    c.coinbase.segwit_commitment = false;
+    try std.testing.expectError(error.MainnetRequiresSegwitCommitment, c.validate());
+    c.coinbase.segwit_commitment = true;
+    try c.validate();
     c.coinbase.address = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
     c.coinbase.segwit_commitment = false;
     for ([_][]const u8{ "testnet", "regtest" }) |name| {
@@ -124,18 +109,11 @@ test "only mainnet requires SegWit coinbase commitment in the configuration" {
     }
 }
 
-test "legacy connection counts do not restrict config or extranonce size" {
-    var c: Config = .{
-        .network = "regtest",
-        .bitcoind = .{ .rpc_user = "test", .rpc_password = "test" },
-        .coinbase = .{ .address = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn" },
-        .stratum = .{ .extranonce1_size = 1 },
-    };
-    try c.validate();
-    for ([_]u64{ 0, 1, 256, 4096, 4097, std.math.maxInt(u64) }) |legacy_limit| {
-        c.stratum.max_connections = legacy_limit;
-        try c.validate();
-    }
+test "unknown configuration fields are rejected" {
+    const allocator = std.testing.allocator;
+    const unknown =
+        "{\"network\":\"regtest\",\"bitcoind\":{\"rpc_user\":\"test\",\"rpc_password\":\"test\"},\"stratum\":{\"unsupported_option\":100}}";
+    try std.testing.expectError(error.UnknownField, Config.parse(allocator, unknown));
 }
 
 test "Stratum connection limit has a finite validated range" {

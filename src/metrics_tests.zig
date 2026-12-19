@@ -2,8 +2,6 @@ const std = @import("std");
 const rt = @import("runtime.zig");
 const metrics = @import("metrics.zig");
 
-const private_name = "bc1qprivatepayoutaddress.worker";
-
 const LockCheckingAllocator = struct {
     backing: std.mem.Allocator,
     mutex: *rt.Mutex,
@@ -23,7 +21,7 @@ const LockCheckingAllocator = struct {
             if (checker.grow) |growth| {
                 checker.grow = null;
                 for (2..34) |id| switch (growth.operation) {
-                    .workers => growth.stats.connect(id, "worker", "Miner/2.0", "00000002", 64) catch {
+                    .workers => growth.stats.connect(id, "Miner/2.0", "00000002", 64) catch {
                         checker.growth_failed = true;
                     },
                     .blocks => {
@@ -64,14 +62,14 @@ const LockCheckingAllocator = struct {
     }
 };
 
-const SnapshotOperation = enum { workers, shares, blocks, worker_chart, save };
+const SnapshotOperation = enum { workers, shares, blocks, save };
 
 fn expectUnlockedSnapshotAllocations(comptime operation: SnapshotOperation) !void {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var stats = metrics.Metrics.init();
     defer stats.deinit();
-    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
+    try stats.connect(1, "Miner/1.0", "00000001", 32);
     stats.share(1, 32, 64, @splat(1), false, 100);
     stats.block(@splat(2), 100, .{ .agent = metrics.Label.init("Miner/1.0"), .ex1 = metrics.Label.init("00000001") }, "queued", false);
     stats.sample();
@@ -89,7 +87,6 @@ fn expectUnlockedSnapshotAllocations(comptime operation: SnapshotOperation) !voi
         .workers => _ = try stats.workers(a, false),
         .shares => _ = try stats.shares(a),
         .blocks => _ = try stats.blocks(a),
-        .worker_chart => _ = try stats.workerChart(a, "worker", null),
         .save => try stats.save(path),
     }
     try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
@@ -107,57 +104,8 @@ test "block snapshots when queried allocate outside the metrics lock" {
     try expectUnlockedSnapshotAllocations(.blocks);
 }
 
-test "worker chart when queried allocates outside the metrics lock" {
-    try expectUnlockedSnapshotAllocations(.worker_chart);
-}
-
 test "metrics persistence when saved allocates outside the metrics lock" {
     try expectUnlockedSnapshotAllocations(.save);
-}
-
-test "worker chart when sessions share a name aggregates only the selected buckets" {
-    rt.io = std.testing.io;
-    rt.alloc = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var stats = metrics.Metrics.init();
-    defer stats.deinit();
-    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
-    try stats.connect(2, "worker", "Miner/2.0", "00000002", 64);
-    try stats.connect(3, "other", "Miner/3.0", "00000003", 128);
-    _ = stats.disconnect(2);
-    const epoch = @divFloor(rt.now(), 5000);
-    const tick = epoch - 3;
-    const slot: usize = @intCast(@mod(tick, 121));
-    stats.workers_map.getPtr(1).?.buckets[slot] = .{ .epoch = tick, .work = 32 };
-    stats.workers_map.getPtr(2).?.buckets[slot] = .{ .epoch = tick, .work = 64 };
-    stats.workers_map.getPtr(3).?.buckets[slot] = .{ .epoch = tick, .work = 128 };
-    stats.workers_map.getPtr(1).?.buckets[@intCast(@mod(epoch - 1000, 121))] = .{ .epoch = epoch - 1000, .work = 1000 };
-    stats.workers_map.getPtr(1).?.buckets[@intCast(@mod(epoch + 1000, 121))] = .{ .epoch = epoch + 1000, .work = 2000 };
-    const all = try stats.workerChart(a, "worker", null);
-    const selected = try stats.workerChart(a, "worker", 2);
-    const missing = try stats.workerChart(a, "missing", null);
-    try std.testing.expectEqual(@as(usize, 120), all.len);
-    var saw_tick = false;
-    for (all) |point| {
-        try std.testing.expectEqual(@as(usize, 1), point.workers);
-        if (point.time == tick * 5000) {
-            saw_tick = true;
-            try std.testing.expectEqual(@as(f64, 96) * 4294967296.0 / 5, point.hashrate);
-        } else {
-            try std.testing.expectEqual(@as(f64, 0), point.hashrate);
-        }
-    }
-    try std.testing.expect(saw_tick);
-    for (selected) |point| {
-        try std.testing.expectEqual(@as(usize, 0), point.workers);
-        try std.testing.expectEqual(if (point.time == tick * 5000) @as(f64, 64) * 4294967296.0 / 5 else @as(f64, 0), point.hashrate);
-    }
-    for (missing) |point| {
-        try std.testing.expectEqual(@as(usize, 0), point.workers);
-        try std.testing.expectEqual(@as(f64, 0), point.hashrate);
-    }
 }
 
 test "metric snapshots when source identities change keep their original owned values" {
@@ -168,7 +116,7 @@ test "metric snapshots when source identities change keep their original owned v
     const a = arena.allocator();
     var stats = metrics.Metrics.init();
     defer stats.deinit();
-    try stats.connect(1, private_name, "OriginalMiner", "00000001", 32);
+    try stats.connect(1, "OriginalMiner", "00000001", 32);
     stats.share(1, 32, 64, @splat(1), false, 100);
     stats.block(@splat(2), 100, .{ .agent = metrics.Label.init("OriginalMiner"), .ex1 = metrics.Label.init("00000001") }, "queued", false);
     const workers = try stats.workers(a, false);
@@ -196,7 +144,7 @@ test "worker snapshots when records grow between locks include the new records" 
     rt.alloc = std.testing.allocator;
     var stats = metrics.Metrics.init();
     defer stats.deinit();
-    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
+    try stats.connect(1, "Miner/1.0", "00000001", 32);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex, .grow = .{ .stats = &stats, .operation = .workers } };
@@ -208,32 +156,31 @@ test "worker snapshots when records grow between locks include the new records" 
     try std.testing.expect(!checker.growth_failed);
 }
 
-test "worker snapshots when no workers match need no temporary allocation" {
+test "worker snapshots when the pool is empty need no temporary allocation" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var stats = metrics.Metrics.init();
     defer stats.deinit();
-    try stats.connect(1, "worker", "Miner/1.0", "00000001", 32);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     rt.alloc = failing.allocator();
     defer rt.alloc = std.testing.allocator;
-    const rows = try stats.clientWorkers(std.testing.allocator, "missing", null);
+    const rows = try stats.workers(std.testing.allocator, false);
     defer std.testing.allocator.free(rows);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
 }
 
-test "worker snapshots when one session matches fit a small allocation budget" {
+test "one worker snapshot fits a small allocation budget" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var stats = metrics.Metrics.init();
     defer stats.deinit();
-    for (1..129) |id| try stats.connect(id, "worker", "Miner/1.0", "00000001", 32);
+    try stats.connect(1, "Miner/1.0", "00000001", 32);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var checker: LockCheckingAllocator = .{ .backing = arena.allocator(), .mutex = &stats.mutex, .max_allocation_bytes = 8192 };
     rt.alloc = checker.allocator();
     defer rt.alloc = std.testing.allocator;
-    const rows = try stats.clientWorkers(arena.allocator(), "worker", 64);
+    const rows = try stats.workers(arena.allocator(), false);
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings("Miner/1.0", rows[0].userAgent);
     try std.testing.expectEqual(@as(usize, 0), checker.locked_calls);
@@ -289,7 +236,7 @@ fn exerciseSnapshotAllocationFailures(a: std.mem.Allocator, operation: SnapshotO
     var stats = metrics.Metrics.init();
     defer stats.deinit();
     for (1..3) |id| {
-        try stats.connect(id, "worker", "Miner/1.0", "00000001", 32);
+        try stats.connect(id, "Miner/1.0", "00000001", 32);
         stats.share(id, 32, 64, @splat(@intCast(id)), false, 100);
         stats.block(@splat(@intCast(id)), @intCast(id), .{ .agent = metrics.Label.init("Miner/1.0"), .ex1 = metrics.Label.init("00000001") }, "queued", false);
     }
@@ -333,7 +280,6 @@ fn exerciseSnapshotAllocationFailures(a: std.mem.Allocator, operation: SnapshotO
                 a.free(row.result);
             }
         },
-        .worker_chart => a.free(try stats.workerChart(a, "worker", null)),
         .save => try stats.save(path),
     }
 }
@@ -346,7 +292,6 @@ test "metric snapshots when allocations fail release temporary memory and unlock
 
 fn expectPublicRows(a: std.mem.Allocator, rows: anytype) !void {
     const encoded = try rt.json(a, rows);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, private_name) == null);
     var parsed = try rt.parse(a, encoded);
     defer parsed.deinit();
     try std.testing.expect(parsed.value.array.items.len > 0);
@@ -367,8 +312,8 @@ test "public miner metrics expose UA and en1 without usernames or session IDs" {
     const a = arena.allocator();
     var stats = metrics.Metrics.init();
     defer stats.deinit();
-    try stats.connect(1001, private_name, "Bitaxe/1.0", "01020304", 32);
-    try stats.connect(1002, private_name, "OtherMiner/2.0", "05060708", 64);
+    try stats.connect(1001, "Bitaxe/1.0", "01020304", 32);
+    try stats.connect(1002, "OtherMiner/2.0", "05060708", 64);
     stats.share(1001, 32, 48, @splat(1), true, 100);
     stats.share(1002, 64, 96, @splat(2), false, 100);
     stats.block(@splat(1), 102, .{ .agent = metrics.Label.init("Bitaxe/1.0"), .ex1 = metrics.Label.init("01020304") }, "queued", false);
@@ -387,18 +332,11 @@ test "public miner metrics expose UA and en1 without usernames or session IDs" {
     try std.testing.expectEqualStrings("01020304", shares[1].extranonce1);
     try expectPublicRows(a, try stats.blocks(a));
 
-    const selected = try stats.clientWorkers(a, private_name, 1002);
-    try std.testing.expectEqual(@as(usize, 1), selected.len);
-    try std.testing.expectEqualStrings("05060708", selected[0].extranonce1);
-    try expectPublicRows(a, selected);
-    try std.testing.expectEqual(@as(usize, 2), (try stats.clientWorkers(a, private_name, null)).len);
-    try std.testing.expectEqual(@as(usize, 0), (try stats.clientWorkers(a, "missing.worker", null)).len);
-
     _ = stats.disconnect(1001);
     try std.testing.expectEqual(@as(usize, 1), (try stats.workers(a, true)).len);
     // History must retain the submitting connection's identity after it is evicted.
     try std.testing.expect(stats.workers_map.remove(1001));
-    try stats.connect(1001, private_name, "ReconnectedMiner/3.0", "090a0b0c", 128);
+    try stats.connect(1001, "ReconnectedMiner/3.0", "090a0b0c", 128);
     try std.testing.expectEqualStrings("01020304", (try stats.shares(a))[1].extranonce1);
     stats.block(@splat(1), 102, .{}, "accepted", true);
     const blocks = try stats.blocks(a);
@@ -407,14 +345,14 @@ test "public miner metrics expose UA and en1 without usernames or session IDs" {
     try std.testing.expectEqual(@as(u64, 1), stats.stats().totals.blocks_accepted);
 }
 
-test "legacy block snapshots remain readable without publishing their worker labels" {
+test "current block snapshots retain public identity without worker labels" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const legacy = try rt.json(a, .{ .hash = @as([32]u8, @splat(2)), .height = @as(u32, 103), .worker = metrics.Label.init(private_name), .time = @as(i64, 1000), .result = metrics.Label.init("accepted"), .accepted = true });
-    var parsed = try std.json.parseFromSlice(metrics.Block, a, legacy, .{});
+    const current = try rt.json(a, .{ .hash = @as([32]u8, @splat(2)), .height = @as(u32, 103), .identity = metrics.Identity{}, .time = @as(i64, 1000), .result = metrics.Label.init("accepted"), .accepted = true });
+    var parsed = try std.json.parseFromSlice(metrics.Block, a, current, .{});
     defer parsed.deinit();
     var stats = metrics.Metrics.init();
     defer stats.deinit();
@@ -439,15 +377,14 @@ test "metric labels when truncated keep complete UTF-8 characters at the storage
     try std.testing.expectEqualStrings(&prefix, metrics.Label.init(&prefix ++ "矿").text());
 }
 
-test "legacy metrics when a label exceeds its buffer reject the snapshot before applying totals" {
+test "unsupported metrics snapshot versions reject before applying totals" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "long-label.json" });
     defer rt.alloc.free(path);
-    const blocks = [_]metrics.Block{.{ .hash = @splat(9), .height = 1, .time = 1, .result = .{ .len = 257 } }};
-    const bytes = try rt.json(rt.alloc, .{ .version = 1, .totals = metrics.Totals{ .blocks_found = 1 }, .workers = [_]u64{}, .blocks = &blocks, .chart = [_]u64{} });
+    const bytes = try rt.json(rt.alloc, .{ .version = 999, .totals = metrics.Totals{ .blocks_found = 1 }, .blocks = [_]u64{}, .chart = [_]u64{} });
     defer rt.alloc.free(bytes);
     try rt.atomicFile(path, bytes);
     var restored = metrics.Metrics.init();
@@ -456,24 +393,21 @@ test "legacy metrics when a label exceeds its buffer reject the snapshot before 
     try std.testing.expectEqual(@as(u64, 0), restored.stats().totals.blocks_found);
 }
 
-test "legacy metrics snapshots load with empty best share buckets" {
+test "current metrics snapshots require all current fields" {
     rt.io = std.testing.io;
     rt.alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "legacy-stats.json" });
+    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "incomplete-stats.json" });
     defer rt.alloc.free(path);
-    const snapshot = try rt.alloc.dupe(u8, "{\"version\":1,\"totals\":{},\"workers\":[],\"blocks\":[],\"chart\":[]}");
+    const snapshot = try rt.alloc.dupe(u8, "{\"version\":2,\"totals\":{},\"blocks\":[],\"chart\":[]}");
     defer rt.alloc.free(snapshot);
     try rt.atomicFile(path, snapshot);
 
     var restored = metrics.Metrics.init();
     defer restored.deinit();
-    try restored.load(path);
-    for (restored.best_share_buckets) |bucket| {
-        try std.testing.expectEqual(@as(i64, 0), bucket.epoch);
-        try std.testing.expectEqual(@as(f64, 0), bucket.difficulty);
-    }
+    try std.testing.expectError(error.MissingField, restored.load(path));
+    try std.testing.expectEqual(@as(u64, 0), restored.stats().totals.blocks_found);
 }
 
 test "metrics persistence prunes chart points older than one day" {
@@ -481,7 +415,7 @@ test "metrics persistence prunes chart points older than one day" {
     rt.alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "old-chart.json" });
+    const path = try std.fs.path.join(rt.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "chart-retention.json" });
     defer rt.alloc.free(path);
     const now = rt.now();
     const points = [_]metrics.Point{
@@ -490,9 +424,9 @@ test "metrics persistence prunes chart points older than one day" {
         .{ .time = now, .hashrate = 3, .workers = 3 },
     };
     const best: [48]metrics.BestShareBucket = @splat(.{});
-    const old = try rt.json(rt.alloc, .{ .version = 2, .totals = metrics.Totals{}, .chart = points, .best_share = best, .best_share_agent = "" });
-    defer rt.alloc.free(old);
-    try rt.atomicFile(path, old);
+    const snapshot = try rt.json(rt.alloc, .{ .version = 2, .totals = metrics.Totals{}, .chart = points, .best_share = best, .best_share_agent = "" });
+    defer rt.alloc.free(snapshot);
+    try rt.atomicFile(path, snapshot);
     var restored = metrics.Metrics.init();
     defer restored.deinit();
     try restored.load(path);
@@ -507,14 +441,14 @@ test "stats persistence keeps totals and charts without session details" {
     defer stats.deinit();
     for (1..5002) |id| {
         var ex1: [16]u8 = undefined;
-        try stats.connect(id, "worker", "Miner/1.0", try std.fmt.bufPrint(&ex1, "{x:0>8}", .{id}), 32);
+        try stats.connect(id, "Miner/1.0", try std.fmt.bufPrint(&ex1, "{x:0>8}", .{id}), 32);
     }
     try std.testing.expectEqual(@as(usize, 5001), stats.stats().connections);
     const share_epoch = @divFloor(rt.now(), 30 * 60 * 1000);
     stats.best_share_buckets[@intCast(@mod(share_epoch, 48))] = .{ .epoch = share_epoch, .difficulty = 1234567 };
     stats.best_share_agent = metrics.Label.init("NiceHash/1.0.0");
     _ = stats.disconnect(1);
-    try stats.connect(5002, "worker", "Miner/1.0", "0000138a", 32);
+    try stats.connect(5002, "Miner/1.0", "0000138a", 32);
     try std.testing.expectEqual(@as(usize, 5001), stats.stats().connections);
     try std.testing.expect(!stats.workers_map.contains(1));
 

@@ -73,15 +73,11 @@ pub const Manager = struct {
     healthy: std.atomic.Value(bool) = .init(true),
     path: []const u8,
     address_path: []const u8,
-    mirror: []const u8,
     last_discovery: i64 = 0,
     last_error: Label = .{},
     dirty: bool = false,
     address_dirty: bool = false,
     history_dirty: bool = false,
-    mirrored_fixed: [128]Label = undefined,
-    mirrored_count: ?usize = null,
-    mirror_warned: bool = false,
     address_warned: bool = false,
     first_offline_mono: ?i64 = null,
     offline_warned: bool = false,
@@ -121,9 +117,7 @@ pub const Manager = struct {
         errdefer rt.alloc.free(path);
         const address_path = try std.fs.path.join(rt.alloc, &.{ c.runtime.data_dir, "p2p-fast-addresses.json" });
         errdefer rt.alloc.free(address_path);
-        const mirror = try std.fs.path.join(rt.alloc, &.{ c.runtime.data_dir, "p2p-fast-peers.json" });
-        errdefer rt.alloc.free(mirror);
-        return .{ .config = c, .engine = e, .path = path, .address_path = address_path, .mirror = mirror, .settings = .{ .enabled = c.p2p.auto_enabled, .targetPeers = c.p2p.target_peers, .inactiveHours = c.p2p.inactive_hours, .fixedInactiveHours = c.p2p.fixed_inactive_hours, .enableIpv6 = c.p2p.enable_ipv6 }, .records = rt.List(Record).init(rt.alloc), .blacklist = rt.List(Blocked).init(rt.alloc), .blacklist_index = std.AutoHashMap(Label, void).init(rt.alloc), .candidates = rt.List(p2p.Candidate).init(rt.alloc), .live = rt.List(*p2p.Peer).init(rt.alloc), .retiring = rt.List(*p2p.Peer).init(rt.alloc), .discovery_cooldowns = std.AutoHashMap(Label, i64).init(rt.alloc) };
+        return .{ .config = c, .engine = e, .path = path, .address_path = address_path, .settings = .{ .enabled = c.p2p.auto_enabled, .targetPeers = c.p2p.target_peers, .inactiveHours = c.p2p.inactive_hours, .fixedInactiveHours = c.p2p.fixed_inactive_hours, .enableIpv6 = c.p2p.enable_ipv6 }, .records = rt.List(Record).init(rt.alloc), .blacklist = rt.List(Blocked).init(rt.alloc), .blacklist_index = std.AutoHashMap(Label, void).init(rt.alloc), .candidates = rt.List(p2p.Candidate).init(rt.alloc), .live = rt.List(*p2p.Peer).init(rt.alloc), .retiring = rt.List(*p2p.Peer).init(rt.alloc), .discovery_cooldowns = std.AutoHashMap(Label, i64).init(rt.alloc) };
     }
     pub fn deinit(m: *Manager) void {
         for (m.live.items) |p| {
@@ -139,7 +133,6 @@ pub const Manager = struct {
         m.discovery_cooldowns.deinit();
         rt.alloc.free(m.path);
         rt.alloc.free(m.address_path);
-        rt.alloc.free(m.mirror);
     }
     pub fn available(m: *Manager) bool {
         const chain = m.config.chain() catch return false;
@@ -281,7 +274,6 @@ pub const Manager = struct {
             m.address_warned = true;
         };
         m.healthy.store(true, .release);
-        m.syncMirrorLocked();
     }
     fn saveStateLocked(m: *Manager) !void {
         var arena = std.heap.ArenaAllocator.init(rt.alloc);
@@ -307,32 +299,6 @@ pub const Manager = struct {
         try rt.atomicFile(m.path, bytes);
         m.address_dirty = false;
         m.address_warned = false;
-    }
-    fn syncMirrorLocked(m: *Manager) void {
-        m.writeMirrorLocked() catch |err| {
-            if (!m.mirror_warned) rt.warn("peer mirror save failed", .{ .reason = @errorName(err) });
-            m.mirror_warned = true;
-            return;
-        };
-        m.mirror_warned = false;
-    }
-    fn writeMirrorLocked(m: *Manager) !void {
-        var fixed: [128][]const u8 = undefined;
-        var count: usize = 0;
-        var changed = false;
-        for (m.records.items) |*r| if (r.fixed) {
-            fixed[count] = r.peer.text();
-            if (count >= (m.mirrored_count orelse 0) or !std.mem.eql(u8, fixed[count], m.mirrored_fixed[count].text())) changed = true;
-            count += 1;
-        };
-        if (!changed and m.mirrored_count == count) return;
-        const mirror = try rt.json(rt.alloc, fixed[0..count]);
-        defer rt.alloc.free(mirror);
-        const existing = if (m.mirrored_count == null) rt.readFile(rt.alloc, m.mirror, 64 * 1024) catch null else null;
-        defer if (existing) |bytes| rt.alloc.free(bytes);
-        if (existing == null or !std.mem.eql(u8, existing.?, mirror)) try rt.atomicFile(m.mirror, mirror);
-        for (fixed[0..count], m.mirrored_fixed[0..count]) |peer, *label| label.* = Label.init(peer);
-        m.mirrored_count = count;
     }
     pub fn load(m: *Manager) !void {
         var had_v4_state = false;
@@ -1054,7 +1020,7 @@ pub const Manager = struct {
             if (now >= next_checkpoint) {
                 if (m.dirty or m.history_dirty or m.address_dirty or !m.healthy.load(.acquire)) {
                     m.saveLocked() catch |err| m.reportStorageError(err);
-                } else if (m.mirror_warned) m.syncMirrorLocked();
+                }
                 next_checkpoint = now + 10_000;
             }
             m.logAvailability(now);
@@ -1455,7 +1421,7 @@ test "peer candidates are stored separately from the authoritative state" {
     try std.testing.expectEqualStrings("[\"8.8.8.8:8333\"]", pool);
 }
 
-test "peer state rejects versions other than four" {
+test "peer state rejects unsupported schema versions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(&tmp);
@@ -1465,31 +1431,11 @@ test "peer state rejects versions other than four" {
     var m = try Manager.init(&c, &e);
     defer m.deinit();
 
-    const obsolete = try rt.json(rt.alloc, State{ .version = 3, .settings = .{}, .records = &.{}, .blacklist = &.{} });
-    defer rt.alloc.free(obsolete);
-    try rt.atomicFile(m.address_path, obsolete);
+    const unsupported = try rt.json(rt.alloc, State{ .version = 999, .settings = .{}, .records = &.{}, .blacklist = &.{} });
+    defer rt.alloc.free(unsupported);
+    try rt.atomicFile(m.address_path, unsupported);
 
     try std.testing.expectError(error.InvalidPeerState, m.load());
-}
-
-test "peer manager ignores export mirrors and only rebuilds them from state" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try testPath(&tmp);
-    defer rt.alloc.free(path);
-    const c = testConfig(path);
-    var e: Engine = undefined;
-    var m = try Manager.init(&c, &e);
-    defer m.deinit();
-
-    try rt.atomicFile(m.mirror, "[\"8.8.8.8:8333\"]");
-    try m.load();
-    try std.testing.expectEqual(@as(usize, 0), m.fixedCount());
-
-    try m.saveLocked();
-    const mirror = try rt.readFileUnbounded(rt.alloc, m.mirror);
-    defer rt.alloc.free(mirror);
-    try std.testing.expectEqualStrings("[]", mirror);
 }
 
 test "peer address cache loads a file larger than the previous byte limit" {
@@ -1570,7 +1516,7 @@ test "automatic candidate selection respects blacklist IPv6 target and exhaustio
     try std.testing.expectEqual(@as(usize, 0), m.autoCount());
     try std.testing.expect(m.blacklisted("1.1.1.1:8333"));
 }
-test "peer mutations roll back failed state commits and export mirrors remain nonauthoritative" {
+test "peer mutations roll back failed state commits" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(&tmp);
@@ -1592,9 +1538,6 @@ test "peer mutations roll back failed state commits and export mirrors remain no
     try std.testing.expect(if (clear) |_| false else |_| true);
     try std.testing.expect(m.blacklisted("8.8.8.8:8333"));
     m.address_path = primary;
-    const bad_mirror = try std.fmt.allocPrint(rt.alloc, "{s}.tmp", .{m.mirror});
-    defer rt.alloc.free(bad_mirror);
-    try rt.mkdir(bad_mirror);
     try m.add("8.8.8.8:8333");
     var restored = try Manager.init(&c, &e);
     defer restored.deinit();
@@ -2000,28 +1943,6 @@ test "candidate limit when duplicates precede unique entries applies after dedup
     defer restored.deinit();
     try restored.load();
     try std.testing.expectEqual(@as(usize, 4096), restored.candidates.items.len);
-}
-
-test "stale export mirror when authoritative state exists cannot resurrect peers" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try testPath(&tmp);
-    defer rt.alloc.free(path);
-    const c = testConfig(path);
-    var e: Engine = undefined;
-    var m = try Manager.init(&c, &e);
-    defer m.deinit();
-    try m.add("8.8.8.8:8333");
-    try rt.atomicFile(m.mirror, "[\"1.1.1.1:8333\"]");
-    var restored = try Manager.init(&c, &e);
-    defer restored.deinit();
-    try restored.load();
-    try std.testing.expectEqual(@as(usize, 1), restored.fixedCount());
-    try std.testing.expectEqualStrings("8.8.8.8:8333", restored.records.items[0].peer.text());
-    try restored.saveLocked();
-    const bytes = try rt.readFileUnbounded(rt.alloc, restored.mirror);
-    defer rt.alloc.free(bytes);
-    try std.testing.expectEqualStrings("[\"8.8.8.8:8333\"]", bytes);
 }
 
 test "auxiliary pool failure after state commit retries without reverting membership" {

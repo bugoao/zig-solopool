@@ -196,16 +196,6 @@ pub const Server = struct {
         if (std.mem.eql(u8, r.path, "/api/blocks")) return jsonResponse(a, stream, 200, try s.stats.blocks(a));
         if (std.mem.eql(u8, r.path, "/api/info/chart")) return jsonResponse(a, stream, 200, try s.stats.chart(a));
         if (std.mem.eql(u8, r.path, "/api/info/best-share-chart")) return jsonResponse(a, stream, 200, try s.stats.bestShareChart(a));
-        if (std.mem.eql(u8, r.path, "/api/pool")) {
-            const m = s.stats.stats();
-            return jsonResponse(a, stream, 200, .{ .totalHashRate = m.hashrate, .blockHeight = s.engine.snapshot().height -| 1, .totalMiners = m.connections, .blocksFound = try s.stats.blocks(a) });
-        }
-        if (std.mem.eql(u8, r.path, "/api/network")) {
-            const j = s.engine.snapshot();
-            return jsonResponse(a, stream, 200, .{ .chain = s.config.network, .blocks = j.height -| 1, .difficulty = j.networkDifficulty, .ready = j.ready });
-        }
-        if (std.mem.eql(u8, r.path, "/api/info")) return jsonResponse(a, stream, 200, .{ .blockData = try s.stats.blocks(a), .workers = try s.stats.workers(a, false), .uptime = s.stats.stats().uptime });
-        if (std.mem.startsWith(u8, r.path, "/api/client/")) return s.clientInfo(a, stream, r.path[12..]);
         return jsonResponse(a, stream, 404, .{ .@"error" = "Not found" });
     }
     fn hasSession(s: *Server, r: Request) bool {
@@ -318,23 +308,6 @@ pub const Server = struct {
         }
         if (del and std.mem.eql(u8, r.path, "/api/p2p-fast/peers")) return jsonResponse(a, stream, 200, .{ .removed = try s.peers.remove(peer) });
         return jsonResponse(a, stream, 404, .{ .@"error" = "Not found" });
-    }
-    fn clientInfo(s: *Server, a: std.mem.Allocator, stream: rt.Stream, suffix: []const u8) !void {
-        var parts = std.mem.splitScalar(u8, suffix, '/');
-        const address = try decodeUri(a, parts.next() orelse "");
-        if (!std.mem.eql(u8, address, s.config.coinbase.address)) return jsonResponse(a, stream, 404, .{ .@"error" = "Address not found" });
-        const second = parts.next();
-        if (second == null) {
-            const all = try s.stats.workers(a, false);
-            return jsonResponse(a, stream, 200, .{ .bestDifficulty = s.stats.stats().totals.best_difficulty, .workersCount = all.len, .workers = all });
-        }
-        if (std.mem.eql(u8, second.?, "chart")) return jsonResponse(a, stream, 200, try s.stats.chart(a));
-        const worker_name = try decodeUri(a, second.?);
-        const session_text = parts.next();
-        const session = if (session_text) |text| std.fmt.parseInt(u64, text, 10) catch return error.InvalidSession else null;
-        const filtered = try s.stats.clientWorkers(a, worker_name, session);
-        if (filtered.len == 0) return jsonResponse(a, stream, 404, .{ .@"error" = "Worker not found" });
-        return jsonResponse(a, stream, 200, .{ .workers = filtered, .chartData = try s.stats.workerChart(a, worker_name, session) });
     }
 };
 fn field(v: std.json.Value, key: []const u8) std.json.Value {

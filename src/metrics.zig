@@ -23,7 +23,6 @@ pub const Bucket = struct { epoch: i64 = 0, work: f64 = 0 };
 pub const BestShareBucket = struct { epoch: i64 = 0, difficulty: f64 = 0 };
 pub const Worker = struct {
     id: u64,
-    name: Label = .{},
     agent: Label = .{},
     ex1: Label = .{},
     active: bool = true,
@@ -38,8 +37,7 @@ pub const Worker = struct {
 pub const Totals = struct { accepted: u64 = 0, rejected: u64 = 0, stale: u64 = 0, duplicates: u64 = 0, low_diff: u64 = 0, blocks_found: u64 = 0, blocks_accepted: u64 = 0, best_difficulty: f64 = 0, slow_disconnects: u64 = 0, validation_ns: u64 = 0, validation_samples: u64 = 0 };
 pub const Identity = struct { agent: Label = .{}, ex1: Label = .{} };
 const Share = struct { identity: Identity, hash: btc.Hash, difficulty: f64, assigned: f64, time: i64, block: bool };
-// Keep the legacy worker field readable in version-1 snapshots, but never publish it.
-pub const Block = struct { hash: btc.Hash, height: u32, worker: Label = .{}, identity: Identity = .{}, time: i64, result: Label, accepted: bool = false, confirmations: ?i64 = null, next_check_ms: i64 = 0 };
+pub const Block = struct { hash: btc.Hash, height: u32, identity: Identity = .{}, time: i64, result: Label, accepted: bool = false, confirmations: ?i64 = null, next_check_ms: i64 = 0 };
 pub const Point = struct { time: i64, hashrate: f64, workers: usize };
 pub const BestSharePoint = struct { time: i64, difficulty: f64 };
 // Public miner identity is UA + en1 only; usernames can contain payout addresses.
@@ -47,8 +45,6 @@ pub const WorkerDto = struct { userAgent: []const u8, extranonce1: []const u8, a
 const WorkerSnapshot = struct { agent: Label, ex1: Label, active: bool, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64, hashrate: f64 };
 pub const ShareDto = struct { userAgent: []const u8, extranonce1: []const u8, hash: []const u8, difficulty: f64, assignedDifficulty: f64, timestampMs: i64, isBlock: bool };
 pub const BlockDto = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool, confirmations: ?i64, chain_status: enum { unknown, active_chain, orphaned } };
-const LegacyWorker = struct { id: u64, name: []const u8, agent: []const u8, ex1: []const u8, start_ms: i64, last_ms: i64, accepted: u64, rejected: u64, best: f64, diff: f64 };
-const LegacySaved = struct { version: u32, totals: Totals, workers: []const LegacyWorker, blocks: []const Block, chart: []const Point, best_share: [48]BestShareBucket = @splat(.{}), best_share_agent: []const u8 = "" };
 const SavedBlock = struct { hash: []const u8, height: u32, userAgent: []const u8, extranonce1: []const u8, timestampMs: i64, result: []const u8, accepted: bool };
 const Saved = struct { version: u32 = 2, totals: Totals, blocks: []const SavedBlock = &.{}, chart: []const Point, best_share: [48]BestShareBucket, best_share_agent: []const u8 };
 const best_share_interval_ms: i64 = 30 * 60 * 1000;
@@ -81,7 +77,7 @@ pub const Metrics = struct {
         defer m.mutex.unlock();
         m.total.slow_disconnects += 1;
     }
-    pub fn connect(m: *Metrics, id: u64, name: []const u8, agent: []const u8, ex1: []const u8, diff: f64) !void {
+    pub fn connect(m: *Metrics, id: u64, agent: []const u8, ex1: []const u8, diff: f64) !void {
         m.mutex.lock();
         defer m.mutex.unlock();
         // Evict disconnected history when possible; never reject an active worker.
@@ -99,7 +95,7 @@ pub const Metrics = struct {
                 _ = m.workers_map.remove(key);
             }
         }
-        try m.workers_map.put(id, .{ .id = id, .name = Label.init(name), .agent = Label.init(agent), .ex1 = Label.init(ex1), .diff = diff, .start_ms = rt.now(), .last_ms = rt.now() });
+        try m.workers_map.put(id, .{ .id = id, .agent = Label.init(agent), .ex1 = Label.init(ex1), .diff = diff, .start_ms = rt.now(), .last_ms = rt.now() });
     }
     pub fn disconnect(m: *Metrics, id: u64) struct { shares: u64, best_diff: f64 } {
         m.mutex.lock();
@@ -205,15 +201,12 @@ pub const Metrics = struct {
         return .{ .totals = m.total, .best_share_agent = m.best_share_agent, .hashrate = rate(&m.buckets, rt.now(), m.started), .connections = count, .uptime = @divFloor(rt.now() - m.started, 1000), .validation_avg_ns = m.total.validation_ns / @max(1, m.total.validation_samples) };
     }
     pub fn workers(m: *Metrics, a: std.mem.Allocator, active_only: bool) ![]WorkerDto {
-        return m.filteredWorkers(a, active_only, null, null);
+        return m.filteredWorkers(a, active_only);
     }
-    pub fn clientWorkers(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]WorkerDto {
-        return m.filteredWorkers(a, false, name, session);
+    fn matchesWorker(w: *const Worker, active_only: bool) bool {
+        return !active_only or w.active;
     }
-    fn matchesWorker(w: *const Worker, active_only: bool, name: ?[]const u8, session: ?u64) bool {
-        return (!active_only or w.active) and (name == null or std.mem.eql(u8, w.name.text(), name.?)) and (session == null or w.id == session.?);
-    }
-    fn snapshotWorkers(m: *Metrics, active_only: bool, name: ?[]const u8, session: ?u64) !rt.List(WorkerSnapshot) {
+    fn snapshotWorkers(m: *Metrics, active_only: bool) !rt.List(WorkerSnapshot) {
         var snapshot = rt.List(WorkerSnapshot).init(rt.alloc);
         errdefer snapshot.deinit();
         while (true) {
@@ -221,7 +214,7 @@ pub const Metrics = struct {
             var count: usize = 0;
             var it = m.workers_map.valueIterator();
             while (it.next()) |w| {
-                if (matchesWorker(w, active_only, name, session)) count += 1;
+                if (matchesWorker(w, active_only)) count += 1;
             }
             if (snapshot.capacity < count) {
                 m.mutex.unlock();
@@ -231,15 +224,15 @@ pub const Metrics = struct {
             const now = rt.now();
             it = m.workers_map.valueIterator();
             while (it.next()) |w| {
-                if (!matchesWorker(w, active_only, name, session)) continue;
+                if (!matchesWorker(w, active_only)) continue;
                 snapshot.appendAssumeCapacity(.{ .agent = w.agent, .ex1 = w.ex1, .active = w.active, .start_ms = w.start_ms, .last_ms = w.last_ms, .accepted = w.accepted, .rejected = w.rejected, .best = w.best, .diff = w.diff, .hashrate = if (w.active) rate(&w.buckets, now, w.start_ms) else 0 });
             }
             m.mutex.unlock();
             return snapshot;
         }
     }
-    fn filteredWorkers(m: *Metrics, a: std.mem.Allocator, active_only: bool, name: ?[]const u8, session: ?u64) ![]WorkerDto {
-        var snapshot = try m.snapshotWorkers(active_only, name, session);
+    fn filteredWorkers(m: *Metrics, a: std.mem.Allocator, active_only: bool) ![]WorkerDto {
+        var snapshot = try m.snapshotWorkers(active_only);
         defer snapshot.deinit();
         const out = try a.alloc(WorkerDto, snapshot.items.len);
         errdefer a.free(out);
@@ -394,30 +387,6 @@ pub const Metrics = struct {
         }
         return out;
     }
-    pub fn workerChart(m: *Metrics, a: std.mem.Allocator, name: []const u8, session: ?u64) ![]Point {
-        const out = try a.alloc(Point, 120);
-        var work: [120]f64 = @splat(0);
-        var count: usize = 0;
-        m.mutex.lock();
-        const now = rt.now();
-        const epoch = @divFloor(now, 5000);
-        var it = m.workers_map.valueIterator();
-        while (it.next()) |w| {
-            if (!std.mem.eql(u8, w.name.text(), name) or (session != null and w.id != session.?)) continue;
-            if (w.active) count += 1;
-            for (&work, 0..) |*total_work, index| {
-                const tick = epoch - 119 + @as(i64, @intCast(index));
-                const b = w.buckets[@intCast(@mod(tick, 121))];
-                if (b.epoch == tick) total_work.* += b.work;
-            }
-        }
-        m.mutex.unlock();
-        for (out, work, 0..) |*point, total_work, index| {
-            const tick = epoch - 119 + @as(i64, @intCast(index));
-            point.* = .{ .time = tick * 5000, .hashrate = total_work * 4294967296.0 / 5, .workers = count };
-        }
-        return out;
-    }
     pub fn save(m: *Metrics, path: []const u8) !void {
         // Serialize snapshots through rename so an older periodic save cannot
         // overwrite a confirmation or race it for the same temporary file.
@@ -463,27 +432,7 @@ pub const Metrics = struct {
         defer versioned.deinit();
         const now = rt.now();
         const oldest = now - chart_retention_ms;
-        if (versioned.value.version == 1) {
-            var legacy = try std.json.parseFromSlice(LegacySaved, rt.alloc, bytes, .{ .allocate = .alloc_always });
-            defer legacy.deinit();
-            if (legacy.value.blocks.len > 4096 or legacy.value.chart.len > max_chart_points) return error.InvalidStatsSnapshot;
-            for (legacy.value.blocks) |*entry| {
-                if (!entry.identity.agent.valid() or !entry.identity.ex1.valid() or !entry.result.valid()) return error.InvalidStatsSnapshot;
-            }
-            try m.blocks_list.ensureUnusedCapacity(legacy.value.blocks.len);
-            try m.points.ensureUnusedCapacity(legacy.value.chart.len);
-            m.total = legacy.value.totals;
-            m.best_share_buckets = legacy.value.best_share;
-            m.best_share_agent = Label.init(legacy.value.best_share_agent);
-            for (legacy.value.blocks) |entry| {
-                var restored = entry;
-                restored.worker = .{};
-                restored.confirmations = null;
-                restored.next_check_ms = 0;
-                m.blocks_list.appendAssumeCapacity(restored);
-            }
-            for (legacy.value.chart) |point| if (point.time >= oldest and point.time <= now) try m.points.append(point);
-        } else if (versioned.value.version == 2) {
+        if (versioned.value.version == 2) {
             var saved = try std.json.parseFromSlice(Saved, rt.alloc, bytes, .{ .allocate = .alloc_always });
             defer saved.deinit();
             if (saved.value.blocks.len > 4096 or saved.value.chart.len > max_chart_points) return error.InvalidStatsSnapshot;

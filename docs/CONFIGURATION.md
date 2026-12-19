@@ -12,11 +12,11 @@
 | `log_level` | `info` | 支持 `debug`、`info`、`warn`、`error`；`debug` 包含传输调试信息 |
 | `coinbase.address` | 空，必须填写 | 当前网络的固定 Bitcoin 收款地址 |
 | `coinbase.message` | `ZigSolo` | Coinbase 标记，最多 80 字节；空间或重量不足时省略，另为工作轮次预留 9 字节 |
-| `coinbase.segwit_commitment` | `true` | 构建 SegWit coinbase commitment。主网（`mainnet` 或 `bitcoin`）必须启用 |
+| `coinbase.segwit_commitment` | `true` | 构建 SegWit coinbase commitment。主网必须启用 |
 
 所有 worker 共享此固定收款地址。矿机用户名用于统计标签，不作为地址或账户解析；矿池不维护 worker 收益分账账户。
 
-用户名仅保留为内部标签和兼容查询条件。公开矿工、share 和区块记录通过 `userAgent` 与 `extranonce1` 识别连接，不返回 `name`、`worker` 或内部 `sessionId`，避免用户名中包含的地址进入公开页面。
+矿工用户名仅用于 Stratum 授权和提交匹配。公开矿工、share 和区块记录通过 `userAgent` 与 `extranonce1` 识别连接，不返回用户名或内部会话编号，避免用户名中包含的地址进入公开页面。
 
 日志写入 stderr，时间为 UTC，精确到微秒。INFO 记录启动、新区块、模板更新、P2P 管理启动与恢复、ZMQ 连接和矿机生命周期。逐节点的 P2P 建连、握手、失败重试及扫描细节使用 DEBUG。存在预期监听节点时，全部离线持续 30 秒输出一次 WARN，恢复连接后输出一次 INFO。`job_id` 和 `nbits` 使用十六进制，`reward` 以 sat 为单位，`en1` 与 Stratum 下发值一致。P2P 和 ZMQ 的区块哈希采用 Core RPC 的显示顺序。
 
@@ -32,9 +32,9 @@
 | `p2p_fast_peer` | `null` | 可选 Bitcoin P2P endpoint，例如 `127.0.0.1:8333` |
 | `zmq_block_urls` | `[]` | Core 的 `hashblock` 或 `rawblock` 发布地址 |
 
-已移除 `bitcoind.p2p_fast_job_timeout_ms`。旧 JSON 中的该字段会被忽略，配置转换工具会省略它。快作业按模板和缓存状态保留。
+快作业按模板和缓存状态保留。配置字段及默认值以 `config.example.json` 和 `src/config.zig` 为准，未知字段会导致启动配置校验失败。
 
-P2P 抢先发布 clean 后，ZMQ 和 Longpoll 继续请求模板。Core 仍在上一链尖时，旧 GBT 只能推进 Longpoll 游标。快父块的确认期限使用 `failure_grace_ms`，从快作业发布起算。旧链尖的 RPC 成功不会延长期限。超期暂停发工，直到 Core 确认快父块、选择其他活动链尖或明确报告快父块无效。关闭 P2P 时，由 ZMQ 和 Longpoll 竞争发布新区块的 clean 作业。
+P2P 抢先发布 clean 后，ZMQ 和 Longpoll 继续请求模板。Core 仍在上一链尖时，旧 GBT 只能推进 Longpoll 游标，直到确认快父块或 RPC 故障宽限期耗尽。RPC 健康时不存在快父块确认期限。RPC 故障宽限期从 RPC 故障起算，耗尽后断开矿工。RPC 恢复后，首个与 Core 链尖校验一致的权威 GBT 以 clean 作业接管，包括 Core 仍报告上一链尖的情况。已经进入持久化提交队列的区块候选继续独立重试。关闭 P2P 时，由 ZMQ 和 Longpoll 竞争发布新区块的 clean 作业。
 
 Core 必须开启 RPC、完成同步并使用匹配的网络和创世块。配置校验不会发起连接，这些检查在启动时执行。
 
@@ -66,9 +66,9 @@ Longpoll 是持续等待的独立请求，不使用普通 RPC 超时作为空闲
 | `late_share_grace_ms` | `2000` | clean 通知写入后，旧普通作业分配继续接收迟到 share 的窗口，仍受模板状态限制 |
 | `idle_timeout_secs` | `60` | 连接建立后未完成授权的超时，不作用于已授权矿机 |
 
-局域网接入时，将 `listen_addr` 设置为服务器的 LAN 地址或 `0.0.0.0`，并向矿机提供实际 endpoint。矿池不会在公开 API 中发布该接入信息。兼容字段 `stratum.public_url` 不用于公开 API 输出。
+局域网接入时，将 `listen_addr` 设置为服务器的 LAN 地址或 `0.0.0.0`，并向矿机提供实际 endpoint。矿池不会在公开 API 中发布该接入信息。
 
-同时连接的矿机数由 `connection_limit` 限制，默认值为 1024，允许范围为 1–4096。达到上限时，新连接会被关闭，且不会分配矿机状态；现有连接不受影响。旧配置中的 `stratum.max_connections` 仍可读取，但其值被忽略。
+同时连接的矿机数由 `connection_limit` 限制，默认值为 1024，允许范围为 1–4096。达到上限时，新连接会被关闭，且不会分配矿机状态；现有连接不受影响。
 
 Stratum 由一个接入线程和一个共享非阻塞 I/O 线程处理连接，不按矿机数创建读写线程。Linux 使用 epoll，Windows 使用 AFD Poll。
 
@@ -114,7 +114,7 @@ Stratum 由一个接入线程和一个共享非阻塞 I/O 线程处理连接，�
 
 PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访问 `/p2p-fast-peers`，在表单中登录；UUID 不写入 URL。页面自动携带独立登录令牌，认证后的修改请求携带会话 CSRF 令牌；默认兼容代理的 `$host`、`$http_host` 及后端 Host 改写，无需配置 `public_origin`。如显式填写该字段，协议、域名和端口仍须严格匹配。系统不隐式信任转发头，详见[反向代理配置](../deploy/REVERSE-PROXY.md)。
 
-公开查询包括 `/api/config`、`/api/stats`、`/api/workers`、`/api/shares`、`/api/blocks`、`/api/info/chart` 和 `/api/p2p/activity`。兼容查询还包括 `/api/pool`、`/api/network`、`/api/info` 及固定收款地址范围内的 `/api/client/:address/...`。
+公开查询包括 `/api/config`、`/api/stats`、`/api/workers`、`/api/shares`、`/api/blocks`、`/api/info/chart`、`/api/info/best-share-chart` 和 `/api/p2p/activity`。
 
 `/api/blocks` 中的 `accepted` 记录节点曾接收该区块，重组不会修改历史计数。后台通过 `getblockheader` 复核已接收的区块，优先查询近期记录，每个区块至少间隔 15 秒复查。主链区块的 `chain_status` 为 `active_chain`，`confirmations` 为确认数。脱离主链时分别为 `orphaned` 和 `-1`。重启后尚未查询或查询失败时分别为 `unknown` 和 `null`。历史记录较多或 RPC 响应慢时，更新可能延迟。
 
@@ -149,7 +149,7 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 
 主网通过独立的 `getaddr` 连接轮询种子、已管理节点及缓存候选。单条消息最多接收 1000 个地址，候选缓存最多 4096 条。启用发现时立即唤醒工作线程，扫描每 20 秒最多启动一次，重复的手动请求合并。页面显示排队、扫描、完成时间、候选新增数量和最近错误。关闭自动发现会取消进行中的扫描。
 
-“导入 JSON”读取“导出 JSON”生成的节点字符串数组，例如 `["node.example.com:8333", "[2606:4700::1111]:8333"]`，也兼容两个参考项目的同类导出。导入增量合并固定列表，跳过已有固定/配置节点、文件内重复地址及黑名单节点；不删除文件中缺少的已有节点，也不重置其固定时间或快速记录。最多保留 128 个固定节点，合并后超限或任一地址无效时整批失败。
+“导入 JSON”读取本页面“导出 JSON”生成的节点字符串数组，例如 `["node.example.com:8333", "[2606:4700::1111]:8333"]`。导入增量合并固定列表，跳过已有固定/配置节点、文件内重复地址及黑名单节点；不删除文件中缺少的已有节点，也不重置其固定时间或快速记录。最多保留 128 个固定节点，合并后超限或任一地址无效时整批失败。
 
 节点表支持地址搜索、来源与状态筛选，以及按 TCP 延迟、快速记录排名、快速新区块数、首次连接或状态排序。首次握手后执行五次 TCP 探测，管理员也可手动探测。页面分别显示最近 P2P 建连耗时、探测最低值和成功次数。自动及手动探测共享四个并行名额，每次建连最多等待三秒。同一节点已有探测时返回 409，达到并行上限时返回 429。TCP 建连和重试次数仅统计 P2P 会话。
 
@@ -179,31 +179,16 @@ PowerShell 可使用 `[guid]::NewGuid().ToString()` 生成 UUID。填写后访�
 
 请监控 `SubmitQueueFull`、`block storage failed` 和 `pending block recovery invalid` 日志，检查 Core、磁盘空间、目录权限及保留的损坏文件。对同一数据目录只运行一个实例。
 
-服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-auto.json`、`p2p-fast-addresses.json`、`p2p-fast-peers.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。P2P 节点状态使用 v4 格式，启动时不会迁移旧格式状态或从固定节点导出镜像恢复节点。黑名单持久化只保留地址，重启后原因和时间标为未知。如需回退到旧版本，恢复升级前的数据备份。
+服务停止并完成落盘后，备份包含 `stats.json`、`p2p-fast-addresses.json`、`p2p-fast-auto.json`、`pending-blocks/` 和 `failed-blocks/` 的完整数据目录。P2P 节点配置、黑名单和活动历史保存在 `p2p-fast-addresses.json`；候选地址保存在 `p2p-fast-auto.json`。黑名单重启后保留地址，原因和时间显示为未知。
 
 ### 轻量持久化文件职责
 
-- `stats.json` v2：汇总统计、最近 24 小时算力曲线（最多 2880 点）、最佳 share 和最近 4096 个区块；区块使用字符串保存 hash、UA、en1 和结果。兼容 v1，worker 会话和最近 share 列表只保存在内存中。
+- `stats.json` v2：汇总统计、最近 24 小时算力曲线（最多 2880 点）、最佳 share 和最近 4096 个区块；区块使用字符串保存 hash、UA、en1 和结果。worker 会话和最近 share 列表只保存在内存中。
 - `p2p-fast-addresses.json` v4：节点设置、固定/自动节点的必要状态和快速区块历史、黑名单地址。这是节点成员关系的权威状态。
 - `p2p-fast-auto.json`：待选择候选的地址字符串数组。数组顺序表示本机首次发现入池顺序，队首先取；重复发现不改变位置，重启保持顺序。与已知状态、黑名单和配置节点去重，关闭 IPv6 时过滤 IPv6 候选。
-- `p2p-fast-peers.json`：固定节点导出镜像，只从权威状态重建，不作为节点状态读取。
 
 候选数严格低于自动目标的 5 倍时开始补充，持续至 4096；默认目标 30，低于 150 时补充。补充只追加到队尾，不会让剩余旧候选一直用不到。手动发现结束后恢复正常水位判断。
 
-各文件仅在自身内容变化时写入。状态提交后，候选池或固定列表镜像写入失败会告警并重试，不撤销已提交的操作；启动时再次过滤跨文件重复。正常停止会尝试保存剩余变更。
-
-## 配置转换
-
-转换器接受嵌套 JSON、环境变量键名的 JSON 和 `.env`，生成原生 JSON。推荐同时提供矿池程序进行校验：
-
-```sh
-python scripts/convert-config.py input.json config.local.json \
-  --payout YOUR_FIXED_BITCOIN_ADDRESS \
-  --pool zig-out/release-fast/bin/zig-solopool
-```
-
-Windows 将 `--pool` 指向 `.exe`；也可用 `--network mainnet`、`testnet` 或 `regtest` 明确选择网络。缺少固定收款地址时必须提供 `--payout`。
-
-转换失败不会写出文件，已有输出不会覆盖；不支持的设置会列出参数名供复核。`.env` 支持简单引号、`export` 和行尾注释，不执行变量插值或 shell 命令。转换器只处理配置，不转换数据库、统计、节点状态或候选区块文件。
+各文件仅在自身内容变化时写入。节点状态与候选地址分别通过原子文件替换保存；候选文件写入失败会告警并重试，不撤销已提交的节点状态。启动时会再次过滤重复地址，正常停止会尝试保存剩余变更。
 
 生产部署的文件权限、服务管理和备份流程见[部署与运维](../deploy/README.md)。
